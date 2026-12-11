@@ -4,9 +4,13 @@ using Meta.XR.MRUtilityKit;
 using MRUKSpectator.CameraController;
 using MRUKSpectator.Markers;
 using MRUKSpectator.Network;
+using MRUKSpectator.RealityCapture;
+using MRUKSpectator.Simulation;
+using MRUKSpectator.Supervisor;
 using MRUKSpectator.UI;
 using MRUKSpectator.Visualization;
 using UnityEditor;
+using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.Rendering.Universal;
@@ -82,6 +86,10 @@ namespace MRUKSpectator.Editor
             mgrGo.AddComponent<SpectatorServer>();
             mgrGo.AddComponent<SpectatorRoomManager>();
             mgrGo.AddComponent<SpectatorMarkerManager>();
+            mgrGo.AddComponent<SupervisorController>();
+            mgrGo.AddComponent<SpectatorCameraStreamManager>();
+            mgrGo.AddComponent<SpectatorMockQuestSimulator>();
+            mgrGo.AddComponent<SpectatorCollaborationHUD>();
 
             // Save scene
             Directory.CreateDirectory(Path.GetDirectoryName(PcScenePath));
@@ -90,7 +98,6 @@ namespace MRUKSpectator.Editor
             // 5. Build modern uGUI Canvas HUD
             SpectatorUIBuilder.BuildOrUpgradeCanvas();
 
-            AddSceneToBuildSettings(PcScenePath);
             Debug.Log($"[SpectatorSceneCreator] Successfully created PC Spectator scene with uGUI: {PcScenePath}");
         }
 
@@ -119,10 +126,23 @@ namespace MRUKSpectator.Editor
                 GameObject senderGo = new GameObject("QuestSender");
                 senderGo.AddComponent<QuestSender>();
                 senderGo.AddComponent<SpectatorMarkerManager>();
+                senderGo.AddComponent<SupervisorPresenceView>();
+                senderGo.AddComponent<QuestRealityCapture>();
             }
-            else if (sender.GetComponent<SpectatorMarkerManager>() == null)
+            else
             {
-                sender.gameObject.AddComponent<SpectatorMarkerManager>();
+                if (sender.GetComponent<SpectatorMarkerManager>() == null)
+                {
+                    sender.gameObject.AddComponent<SpectatorMarkerManager>();
+                }
+                if (sender.GetComponent<SupervisorPresenceView>() == null)
+                {
+                    sender.gameObject.AddComponent<SupervisorPresenceView>();
+                }
+                if (sender.GetComponent<QuestRealityCapture>() == null)
+                {
+                    sender.gameObject.AddComponent<QuestRealityCapture>();
+                }
             }
 
             EditorSceneManager.SaveScene(scene);
@@ -131,6 +151,125 @@ namespace MRUKSpectator.Editor
 
             AddSceneToBuildSettings(QuestScenePath);
             Debug.Log($"[SpectatorSceneCreator] Successfully created Quest Spectator scene: {QuestScenePath}");
+        }
+
+        [MenuItem("Tools/MRUK Spectator/Open Spectator PC Scene (Desktop)", priority = 10)]
+        [MenuItem("MRUK Spectator/Open Spectator PC Scene (Desktop)", priority = 10)]
+        public static void OpenPcScene()
+        {
+            if (File.Exists(PcScenePath))
+            {
+                EditorSceneManager.OpenScene(PcScenePath, OpenSceneMode.Single);
+            }
+            else
+            {
+                Debug.LogError($"[SpectatorSceneCreator] PC scene not found: {PcScenePath}");
+            }
+        }
+
+        [MenuItem("Tools/MRUK Spectator/Open Spectator Quest Scene (Headset)", priority = 11)]
+        [MenuItem("MRUK Spectator/Open Spectator Quest Scene (Headset)", priority = 11)]
+        public static void OpenQuestScene()
+        {
+            if (File.Exists(QuestScenePath))
+            {
+                EditorSceneManager.OpenScene(QuestScenePath, OpenSceneMode.Single);
+            }
+            else
+            {
+                Debug.LogError($"[SpectatorSceneCreator] Quest scene not found: {QuestScenePath}");
+            }
+        }
+
+        [MenuItem("Tools/MRUK Spectator/Build PC Spectator Standalone (.exe)", priority = 30)]
+        [MenuItem("MRUK Spectator/Build PC Spectator Standalone (.exe)", priority = 30)]
+        public static void BuildPcSpectatorStandalone()
+        {
+            EnsureBeamMaterialResource();
+            if (!File.Exists(PcScenePath))
+            {
+                Debug.LogError($"[SpectatorSceneCreator] Cannot build: missing {PcScenePath}");
+                return;
+            }
+
+            string outputDir = "Builds/PC";
+            Directory.CreateDirectory(outputDir);
+            string exePath = Path.Combine(outputDir, "MRUKSpectatorPC.exe");
+
+            var options = new BuildPlayerOptions
+            {
+                scenes = new[] { PcScenePath },
+                locationPathName = exePath,
+                target = BuildTarget.StandaloneWindows64,
+                options = BuildOptions.None
+            };
+
+            BuildReport report = BuildPipeline.BuildPlayer(options);
+            if (report.summary.result == BuildResult.Succeeded)
+            {
+                Debug.Log($"[SpectatorSceneCreator] PC Spectator build succeeded: {exePath} ({report.summary.totalSize} bytes)");
+            }
+            else
+            {
+                Debug.LogError($"[SpectatorSceneCreator] PC Spectator build failed: {report.summary.result}");
+            }
+        }
+
+        [MenuItem("Tools/MRUK Spectator/Verify Compile & Setup (Batchmode)", priority = 40)]
+        [MenuItem("MRUK Spectator/Verify Compile & Setup (Batchmode)", priority = 40)]
+        public static void VerifySetupBatchmode()
+        {
+            EnsureBeamMaterialResource();
+
+            if (!File.Exists(PcScenePath))
+            {
+                Debug.LogError($"[SpectatorVerify] Missing PC scene: {PcScenePath}");
+                return;
+            }
+            if (!File.Exists(QuestScenePath))
+            {
+                Debug.LogError($"[SpectatorVerify] Missing Quest scene: {QuestScenePath}");
+                return;
+            }
+
+            TextAsset sampleRoom = Resources.Load<TextAsset>("SpectatorSampleRoom");
+            if (sampleRoom == null || string.IsNullOrEmpty(sampleRoom.text))
+            {
+                Debug.LogError("[SpectatorVerify] Missing Resources/SpectatorSampleRoom.json!");
+                return;
+            }
+
+            bool questEnabled = false;
+            foreach (var s in EditorBuildSettings.scenes)
+            {
+                if (s.path == QuestScenePath && s.enabled)
+                {
+                    questEnabled = true;
+                    break;
+                }
+            }
+            if (!questEnabled)
+            {
+                Debug.LogWarning($"[SpectatorVerify] {QuestScenePath} is not enabled in EditorBuildSettings.");
+            }
+
+            AssetDatabase.SaveAssets();
+            AssetDatabase.Refresh();
+            Debug.Log("[SpectatorVerify] SUCCESS");
+        }
+
+        private static void EnsureBeamMaterialResource()
+        {
+            const string matPath = "Assets/MRUKSpectator/Resources/SpectatorBeamUnlit.mat";
+            if (AssetDatabase.LoadAssetAtPath<Material>(matPath) != null) return;
+
+            Shader shader = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
+            if (shader == null) return;
+
+            Directory.CreateDirectory(Path.GetDirectoryName(matPath));
+            Material mat = new Material(shader) { name = "SpectatorBeamUnlit" };
+            AssetDatabase.CreateAsset(mat, matPath);
+            AssetDatabase.SaveAssets();
         }
 
         private static void AddSceneToBuildSettings(string scenePath)

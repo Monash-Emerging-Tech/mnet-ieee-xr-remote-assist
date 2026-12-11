@@ -30,8 +30,10 @@ namespace MRUKSpectator.Whiteboard
         public Texture2D WhiteboardTexture { get; private set; }
         public int TextureWidth => _textureWidth;
         public int TextureHeight => _textureHeight;
+        public bool IsBoardVisible { get; private set; } = true;
 
         private MeshRenderer _meshRenderer;
+        private BoxCollider _boxCollider;
         private Material _whiteboardMaterial;
         private Color32[] _pixelBuffer;
         private bool _isDirty;
@@ -125,10 +127,10 @@ namespace MRUKSpectator.Whiteboard
 
         private void EnsureCollider()
         {
-            if (!TryGetComponent<BoxCollider>(out var boxCollider))
+            if (!TryGetComponent<BoxCollider>(out _boxCollider))
             {
-                boxCollider = gameObject.AddComponent<BoxCollider>();
-                boxCollider.size = new Vector3(1f, 1f, 0.02f);
+                _boxCollider = gameObject.AddComponent<BoxCollider>();
+                _boxCollider.size = new Vector3(1f, 1f, 0.02f);
             }
         }
 
@@ -138,12 +140,14 @@ namespace MRUKSpectator.Whiteboard
             {
                 QuestSender.Instance.OnWhiteboardLineReceived += OnRemoteLineReceived;
                 QuestSender.Instance.OnWhiteboardClearReceived += OnRemoteClearReceived;
+                QuestSender.Instance.OnWhiteboardVisibilityReceived += OnRemoteVisibilityReceived;
             }
 
             if (SpectatorServer.Instance != null)
             {
                 SpectatorServer.Instance.OnWhiteboardLineReceived += OnRemoteLineReceived;
                 SpectatorServer.Instance.OnWhiteboardClearReceived += OnRemoteClearReceived;
+                SpectatorServer.Instance.OnWhiteboardVisibilityReceived += OnRemoteVisibilityReceived;
             }
         }
 
@@ -153,12 +157,49 @@ namespace MRUKSpectator.Whiteboard
             {
                 QuestSender.Instance.OnWhiteboardLineReceived -= OnRemoteLineReceived;
                 QuestSender.Instance.OnWhiteboardClearReceived -= OnRemoteClearReceived;
+                QuestSender.Instance.OnWhiteboardVisibilityReceived -= OnRemoteVisibilityReceived;
             }
 
             if (SpectatorServer.Instance != null)
             {
                 SpectatorServer.Instance.OnWhiteboardLineReceived -= OnRemoteLineReceived;
                 SpectatorServer.Instance.OnWhiteboardClearReceived -= OnRemoteClearReceived;
+                SpectatorServer.Instance.OnWhiteboardVisibilityReceived -= OnRemoteVisibilityReceived;
+            }
+        }
+
+        public void ToggleVisibility(bool broadcast = true)
+        {
+            SetVisible(!IsBoardVisible, broadcast);
+        }
+
+        public void SetVisible(bool visible, bool broadcast = true)
+        {
+            IsBoardVisible = visible;
+
+            if (_meshRenderer != null) _meshRenderer.enabled = visible;
+            foreach (var rend in GetComponentsInChildren<Renderer>(true))
+            {
+                rend.enabled = visible;
+            }
+            if (_boxCollider == null) _boxCollider = GetComponent<BoxCollider>();
+            if (_boxCollider != null) _boxCollider.enabled = visible;
+
+            if (!visible && TryGetComponent<WhiteboardDraggable>(out var draggable))
+            {
+                draggable.ForceEndGrab();
+            }
+
+            if (broadcast)
+            {
+                if (SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
+                {
+                    SpectatorServer.Instance.SendWhiteboardVisibility(visible);
+                }
+                else if (QuestSender.Instance != null && QuestSender.Instance.IsConnected)
+                {
+                    QuestSender.Instance.SendWhiteboardVisibility(visible);
+                }
             }
         }
 
@@ -307,6 +348,11 @@ namespace MRUKSpectator.Whiteboard
         private void OnRemoteClearReceived()
         {
             Clear(false);
+        }
+
+        private void OnRemoteVisibilityReceived(bool visible)
+        {
+            SetVisible(visible, false);
         }
     }
 }

@@ -1,6 +1,8 @@
 using System;
-using UnityEngine;
+using Meta.XR.MRUtilityKit;
 using MRUKSpectator.Network;
+using MRUKSpectator.Supervisor;
+using UnityEngine;
 
 namespace MRUKSpectator.Whiteboard
 {
@@ -43,6 +45,8 @@ namespace MRUKSpectator.Whiteboard
         private Quaternion _grabInitialRotation;
         private Quaternion _sourceInitialRotation;
         private float _lastBroadcastTime;
+        private bool _hasPendingRemotePose;
+        private WhiteboardPosePacket _lastRemoteLocalPose;
 
         public static bool AnyWhiteboardGrabbed { get; private set; }
         public bool IsGrabbed => _activeGrabSource != GrabSourceType.None;
@@ -86,7 +90,19 @@ namespace MRUKSpectator.Whiteboard
 
         private void Update()
         {
+            if (SpectatorWhiteboard.Instance != null && !SpectatorWhiteboard.Instance.IsBoardVisible)
+            {
+                ForceEndGrab();
+                return;
+            }
+
             if (!_allowMovement) return;
+
+            if (_hasPendingRemotePose && !IsGrabbed && SupervisorRoomSpace.GetActiveRoom() != null)
+            {
+                ApplyRemotePose(_lastRemoteLocalPose);
+                _hasPendingRemotePose = false;
+            }
 
             if (_collider == null)
             {
@@ -164,75 +180,41 @@ namespace MRUKSpectator.Whiteboard
 
         private void CheckMouseGrab()
         {
+            if (MRUKSpectator.CameraController.OrbitCameraController.IsCameraDragging) return;
+
             Camera cam = Camera.main;
             if (cam == null) return;
 
             Vector2 mousePos = Vector2.zero;
             bool isDown = false;
-            bool isQPressed = false;
-            bool isEPressed = false;
-            bool isRPressed = false;
 
 #if ENABLE_INPUT_SYSTEM
             var mouse = UnityEngine.InputSystem.Mouse.current;
             var kb = UnityEngine.InputSystem.Keyboard.current;
+            bool altHeld = kb != null && (kb.leftAltKey.isPressed || kb.rightAltKey.isPressed);
             if (mouse != null)
             {
                 mousePos = mouse.position.ReadValue();
-                isDown = mouse.rightButton.wasPressedThisFrame || mouse.middleButton.wasPressedThisFrame;
-            }
-            if (kb != null)
-            {
-                isQPressed = kb.qKey.isPressed;
-                isEPressed = kb.eKey.isPressed;
-                isRPressed = kb.rKey.wasPressedThisFrame;
+                isDown = mouse.rightButton.wasPressedThisFrame ||
+                         mouse.middleButton.wasPressedThisFrame ||
+                         (altHeld && mouse.leftButton.wasPressedThisFrame);
             }
 #elif ENABLE_LEGACY_INPUT_MANAGER
             try
             {
+                bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
                 mousePos = Input.mousePosition;
-                isDown = Input.GetMouseButtonDown(1) || Input.GetMouseButtonDown(2);
-                isQPressed = Input.GetKey(KeyCode.Q);
-                isEPressed = Input.GetKey(KeyCode.E);
-                isRPressed = Input.GetKeyDown(KeyCode.R);
+                isDown = Input.GetMouseButtonDown(1) ||
+                         Input.GetMouseButtonDown(2) ||
+                         (altHeld && Input.GetMouseButtonDown(0));
             }
             catch { }
 #endif
 
+            if (!isDown) return;
+
             Ray ray = cam.ScreenPointToRay(mousePos);
-            bool isHovered = _collider.Raycast(ray, out RaycastHit hit, 50f);
-
-            // Quick rotation when mouse is hovering over whiteboard
-            if (isHovered)
-            {
-                bool rotChanged = false;
-                if (isQPressed)
-                {
-                    transform.Rotate(Vector3.up, -90f * Time.deltaTime, Space.World);
-                    rotChanged = true;
-                }
-                if (isEPressed)
-                {
-                    transform.Rotate(Vector3.up, 90f * Time.deltaTime, Space.World);
-                    rotChanged = true;
-                }
-                if (isRPressed)
-                {
-                    Vector3 lookDir = transform.position - cam.transform.position;
-                    lookDir.y = 0;
-                    if (lookDir.sqrMagnitude > 0.001f)
-                    {
-                        transform.rotation = Quaternion.LookRotation(lookDir.normalized, Vector3.up);
-                        rotChanged = true;
-                    }
-                }
-                if (rotChanged)
-                {
-                    MaybeBroadcastPose(false);
-                }
-            }
-
-            if (isDown && isHovered)
+            if (_collider.Raycast(ray, out RaycastHit hit, 50f))
             {
                 StartGrab(GrabSourceType.Mouse, hit, ray, Quaternion.identity);
             }
@@ -321,12 +303,13 @@ namespace MRUKSpectator.Whiteboard
 #if ENABLE_INPUT_SYSTEM
             var mouse = UnityEngine.InputSystem.Mouse.current;
             var kb = UnityEngine.InputSystem.Keyboard.current;
+            bool altHeld = kb != null && (kb.leftAltKey.isPressed || kb.rightAltKey.isPressed);
             if (mouse != null)
             {
                 mousePos = mouse.position.ReadValue();
                 mouseDelta = mouse.delta.ReadValue();
                 scroll = mouse.scroll.ReadValue().y * 0.002f;
-                isHeld = mouse.rightButton.isPressed || mouse.middleButton.isPressed;
+                isHeld = mouse.rightButton.isPressed || mouse.middleButton.isPressed || (altHeld && mouse.leftButton.isPressed);
                 isMiddleButton = mouse.middleButton.isPressed;
             }
             if (kb != null)
@@ -340,10 +323,11 @@ namespace MRUKSpectator.Whiteboard
 #elif ENABLE_LEGACY_INPUT_MANAGER
             try
             {
+                bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
                 mousePos = Input.mousePosition;
                 mouseDelta = new Vector2(Input.GetAxis("Mouse X"), Input.GetAxis("Mouse Y")) * 10f;
                 scroll = Input.mouseScrollDelta.y * 0.2f;
-                isHeld = Input.GetMouseButton(1) || Input.GetMouseButton(2);
+                isHeld = Input.GetMouseButton(1) || Input.GetMouseButton(2) || (altHeld && Input.GetMouseButton(0));
                 isMiddleButton = Input.GetMouseButton(2);
                 isShiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
                 isCtrlHeld = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
@@ -461,6 +445,14 @@ namespace MRUKSpectator.Whiteboard
             }
         }
 
+        public void ForceEndGrab()
+        {
+            if (_activeGrabSource != GrabSourceType.None)
+            {
+                EndGrab();
+            }
+        }
+
         private void EndGrab()
         {
             _activeGrabSource = GrabSourceType.None;
@@ -515,10 +507,11 @@ namespace MRUKSpectator.Whiteboard
 
             if (broadcast)
             {
+                MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
                 var pose = new WhiteboardPosePacket
                 {
-                    localPosition = transform.localPosition,
-                    localRotation = transform.localRotation,
+                    localPosition = SupervisorRoomSpace.WorldToLocalPoint(room, transform.position),
+                    localRotation = SupervisorRoomSpace.WorldToLocalRotation(room, transform.rotation),
                     localScale = transform.localScale
                 };
 
@@ -537,8 +530,25 @@ namespace MRUKSpectator.Whiteboard
         {
             if (IsGrabbed) return; // Do not interrupt local manipulation
 
-            transform.localPosition = pose.localPosition;
-            transform.localRotation = pose.localRotation;
+            _lastRemoteLocalPose = pose;
+            MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
+            if (room == null)
+            {
+                _hasPendingRemotePose = true;
+            }
+            else
+            {
+                _hasPendingRemotePose = false;
+            }
+
+            ApplyRemotePose(pose);
+        }
+
+        private void ApplyRemotePose(WhiteboardPosePacket pose)
+        {
+            MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
+            transform.position = SupervisorRoomSpace.LocalToWorldPoint(room, pose.localPosition);
+            transform.rotation = SupervisorRoomSpace.LocalToWorldRotation(room, pose.localRotation);
             if (pose.localScale.sqrMagnitude > 0.001f)
             {
                 transform.localScale = pose.localScale;

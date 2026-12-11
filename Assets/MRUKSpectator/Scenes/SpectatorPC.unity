@@ -2362,6 +2362,7 @@ MonoBehaviour:
   _orbitSensitivity: 3.5
   _zoomSensitivity: 4
   _panSensitivity: 0.015
+  _keyboardMoveSpeed: 3.2
   _smoothSpeed: 12
   _followPlayer: 0
   _playerToFollow: {fileID: 0}

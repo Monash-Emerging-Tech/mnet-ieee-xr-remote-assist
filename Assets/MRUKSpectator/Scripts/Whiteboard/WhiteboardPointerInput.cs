@@ -216,6 +216,15 @@ namespace MRUKSpectator.Whiteboard
 
         private void UpdateMousePointer(ref PointerState state)
         {
+            if (MRUKSpectator.CameraController.OrbitCameraController.IsCameraDragging ||
+                WhiteboardDraggable.AnyWhiteboardGrabbed ||
+                (SpectatorWhiteboard.Instance != null && !SpectatorWhiteboard.Instance.IsBoardVisible))
+            {
+                if (state.Indicator != null && state.Indicator.activeSelf) state.Indicator.SetActive(false);
+                state.IsDrawing = false;
+                return;
+            }
+
             Camera cam = Camera.main;
             if (cam == null) return;
 
@@ -227,21 +236,21 @@ namespace MRUKSpectator.Whiteboard
 #if ENABLE_INPUT_SYSTEM
             var mouse = UnityEngine.InputSystem.Mouse.current;
             var kb = UnityEngine.InputSystem.Keyboard.current;
-            bool isShiftHeld = kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed);
+            bool isModifierHeld = kb != null && (kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed || kb.leftAltKey.isPressed || kb.rightAltKey.isPressed);
             if (mouse != null)
             {
                 mousePos = mouse.position.ReadValue();
-                isDown = mouse.leftButton.wasPressedThisFrame && !isShiftHeld;
-                isHeld = mouse.leftButton.isPressed && !isShiftHeld;
+                isDown = mouse.leftButton.wasPressedThisFrame && !isModifierHeld;
+                isHeld = mouse.leftButton.isPressed && !isModifierHeld;
                 isUp = mouse.leftButton.wasReleasedThisFrame;
             }
 #elif ENABLE_LEGACY_INPUT_MANAGER
             try
             {
-                bool isShiftHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+                bool isModifierHeld = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift) || Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
                 mousePos = Input.mousePosition;
-                isDown = Input.GetMouseButtonDown(0) && !isShiftHeld;
-                isHeld = Input.GetMouseButton(0) && !isShiftHeld;
+                isDown = Input.GetMouseButtonDown(0) && !isModifierHeld;
+                isHeld = Input.GetMouseButton(0) && !isModifierHeld;
                 isUp = Input.GetMouseButtonUp(0);
             }
             catch { }

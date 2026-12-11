@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -28,6 +29,10 @@ namespace MRUKSpectator.Network
         public event Action<WhiteboardLinePacket> OnWhiteboardLineReceived;
         public event Action OnWhiteboardClearReceived;
         public event Action<WhiteboardPosePacket> OnWhiteboardPoseReceived;
+        public event Action<bool> OnWhiteboardVisibilityReceived;
+        public event Action<HandPosePacket> OnHandPoseReceived;
+        public event Action<CameraFramePacket> OnCameraFrameReceived;
+        public event Action<CameraRigPosePacket> OnCameraRigPoseReceived;
 
         public bool IsRunning { get; private set; }
         public int ConnectedClientCount => _clientThreads.Count;
@@ -42,7 +47,9 @@ namespace MRUKSpectator.Network
         private int _guestCounter = 1;
         private SpaceSharingDataPacket? _cachedSpaceSharingPacket;
         private string _cachedRoomJson;
+        private bool _cachedWhiteboardVisible = true;
 
+        private readonly object _writeLock = new();
         private readonly ConcurrentDictionary<string, TcpClient> _clients = new();
         private readonly ConcurrentDictionary<string, Thread> _clientThreads = new();
         private readonly ConcurrentDictionary<string, string> _clientPlayerIds = new();
@@ -57,6 +64,11 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<WhiteboardLinePacket> _whiteboardLineQueue = new();
         private readonly ConcurrentQueue<bool> _whiteboardClearQueue = new();
         private readonly ConcurrentQueue<WhiteboardPosePacket> _whiteboardPoseQueue = new();
+        private readonly ConcurrentQueue<bool> _whiteboardVisibilityQueue = new();
+        private readonly ConcurrentQueue<HandPosePacket> _handPoseQueue = new();
+        private readonly ConcurrentQueue<CameraFramePacket> _cameraFrameQueue = new();
+        private readonly ConcurrentQueue<CameraRigPosePacket> _cameraRigPoseQueue = new();
+        private readonly Dictionary<string, CameraFramePacket> _latestCameraFrames = new();
 
         private static readonly Color32[] PlayerColorPalette = new Color32[]
         {
@@ -193,6 +205,42 @@ namespace MRUKSpectator.Network
             {
                 OnWhiteboardPoseReceived?.Invoke(pose);
             }
+
+            while (_whiteboardVisibilityQueue.TryDequeue(out var wbVisible))
+            {
+                OnWhiteboardVisibilityReceived?.Invoke(wbVisible);
+            }
+
+            while (_handPoseQueue.TryDequeue(out var handPose))
+            {
+                OnHandPoseReceived?.Invoke(handPose);
+            }
+
+            bool hasRigPose = false;
+            CameraRigPosePacket latestRigPose = default;
+            while (_cameraRigPoseQueue.TryDequeue(out var rigPose))
+            {
+                latestRigPose = rigPose;
+                hasRigPose = true;
+            }
+            if (hasRigPose)
+            {
+                OnCameraRigPoseReceived?.Invoke(latestRigPose);
+            }
+
+            _latestCameraFrames.Clear();
+            while (_cameraFrameQueue.TryDequeue(out var frame))
+            {
+                string key = string.IsNullOrEmpty(frame.playerId) ? "Player_1" : frame.playerId;
+                _latestCameraFrames[key] = frame;
+            }
+            if (_latestCameraFrames.Count > 0)
+            {
+                foreach (var frame in _latestCameraFrames.Values)
+                {
+                    OnCameraFrameReceived?.Invoke(frame);
+                }
+            }
         }
 
         private void ListenForClients()
@@ -229,7 +277,10 @@ namespace MRUKSpectator.Network
             {
                 // Send immediate ACK
                 byte[] ack = PacketFramer.WrapPacket(PacketType.ConnectionAck, Encoding.UTF8.GetBytes("Welcome"));
-                stream.Write(ack, 0, ack.Length);
+                lock (_writeLock)
+                {
+                    stream.Write(ack, 0, ack.Length);
+                }
 
                 // Assign role and unique player ID
                 string assignedPlayerId;
@@ -263,21 +314,31 @@ namespace MRUKSpectator.Network
                     role = assignedRole
                 };
                 byte[] assignFramed = PacketFramer.WrapPacket(PacketType.AssignPlayer, AssignPlayerPacket.Serialize(assignPacket));
-                stream.Write(assignFramed, 0, assignFramed.Length);
-
-                // If this is a Guest and we already have cached SpaceSharingData, send it immediately
-                if (assignedRole == 1 && _cachedSpaceSharingPacket.HasValue)
+                lock (_writeLock)
                 {
-                    byte[] shareFramed = PacketFramer.WrapPacket(PacketType.SpaceSharingData, SpaceSharingDataPacket.Serialize(_cachedSpaceSharingPacket.Value));
-                    stream.Write(shareFramed, 0, shareFramed.Length);
-                    Debug.Log($"[SpectatorServer] Forwarded cached SpaceSharingData to guest {endpoint}");
-                }
+                    stream.Write(assignFramed, 0, assignFramed.Length);
 
-                // If cached room JSON is available, send to guest as fallback
-                if (assignedRole == 1 && !string.IsNullOrEmpty(_cachedRoomJson))
-                {
-                    byte[] roomFramed = PacketFramer.WrapPacket(PacketType.RoomData, Encoding.UTF8.GetBytes(_cachedRoomJson));
-                    stream.Write(roomFramed, 0, roomFramed.Length);
+                    // If this is a Guest and we already have cached SpaceSharingData, send it immediately
+                    if (assignedRole == 1 && _cachedSpaceSharingPacket.HasValue)
+                    {
+                        byte[] shareFramed = PacketFramer.WrapPacket(PacketType.SpaceSharingData, SpaceSharingDataPacket.Serialize(_cachedSpaceSharingPacket.Value));
+                        stream.Write(shareFramed, 0, shareFramed.Length);
+                        Debug.Log($"[SpectatorServer] Forwarded cached SpaceSharingData to guest {endpoint}");
+                    }
+
+                    // If cached room JSON is available, send to guest as fallback
+                    if (assignedRole == 1 && !string.IsNullOrEmpty(_cachedRoomJson))
+                    {
+                        byte[] roomFramed = PacketFramer.WrapPacket(PacketType.RoomData, Encoding.UTF8.GetBytes(_cachedRoomJson));
+                        stream.Write(roomFramed, 0, roomFramed.Length);
+                    }
+
+                    // Sync current whiteboard visibility to newly connected headset
+                    if (!_cachedWhiteboardVisible)
+                    {
+                        byte[] wbVisFramed = PacketFramer.WrapPacket(PacketType.WhiteboardVisibility, new byte[] { 0 });
+                        stream.Write(wbVisFramed, 0, wbVisFramed.Length);
+                    }
                 }
 
                 while (!_shouldStop && client.Connected)
@@ -322,15 +383,47 @@ namespace MRUKSpectator.Network
                                 case PacketType.SpawnMarker:
                                     MarkerPacket marker = MarkerPacket.Deserialize(payload);
                                     _spawnMarkerQueue.Enqueue(marker);
+                                    BroadcastPacketExcept(endpoint, PacketType.SpawnMarker, payload);
                                     break;
 
                                 case PacketType.DeleteMarker:
                                     string delId = Encoding.UTF8.GetString(payload);
                                     _deleteMarkerQueue.Enqueue(delId);
+                                    BroadcastPacketExcept(endpoint, PacketType.DeleteMarker, payload);
                                     break;
 
                                 case PacketType.ClearMarkers:
                                     _clearMarkersQueue.Enqueue(true);
+                                    BroadcastPacketExcept(endpoint, PacketType.ClearMarkers, payload);
+                                    break;
+
+                                case PacketType.HandPoseData:
+                                    HandPosePacket handPose = HandPosePacket.Deserialize(payload);
+                                    if (string.IsNullOrEmpty(handPose.playerId) || handPose.playerId == "Player_1")
+                                    {
+                                        if (_clientPlayerIds.TryGetValue(endpoint, out var actualId))
+                                        {
+                                            handPose.playerId = actualId;
+                                        }
+                                    }
+                                    _handPoseQueue.Enqueue(handPose);
+                                    break;
+
+                                case PacketType.CameraFrame:
+                                    CameraFramePacket camFrame = CameraFramePacket.Deserialize(payload);
+                                    if (string.IsNullOrEmpty(camFrame.playerId) || camFrame.playerId == "Player_1")
+                                    {
+                                        if (_clientPlayerIds.TryGetValue(endpoint, out var actualId))
+                                        {
+                                            camFrame.playerId = actualId;
+                                        }
+                                    }
+                                    _cameraFrameQueue.Enqueue(camFrame);
+                                    break;
+
+                                case PacketType.CameraRigPose:
+                                    CameraRigPosePacket rigPose = CameraRigPosePacket.Deserialize(payload);
+                                    _cameraRigPoseQueue.Enqueue(rigPose);
                                     break;
 
                                 case PacketType.WhiteboardDrawLine:
@@ -348,6 +441,13 @@ namespace MRUKSpectator.Network
                                     WhiteboardPosePacket wbPose = WhiteboardPosePacket.Deserialize(payload);
                                     _whiteboardPoseQueue.Enqueue(wbPose);
                                     BroadcastPacketExcept(endpoint, PacketType.WhiteboardPose, payload);
+                                    break;
+
+                                case PacketType.WhiteboardVisibility:
+                                    bool wbVis = payload != null && payload.Length > 0 && payload[0] != 0;
+                                    _cachedWhiteboardVisible = wbVis;
+                                    _whiteboardVisibilityQueue.Enqueue(wbVis);
+                                    BroadcastPacketExcept(endpoint, PacketType.WhiteboardVisibility, payload);
                                     break;
 
                                 case PacketType.Ping:
@@ -385,7 +485,10 @@ namespace MRUKSpectator.Network
             {
                 byte[] framed = PacketFramer.WrapPacket(type, payload);
                 var stream = client.GetStream();
-                stream.Write(framed, 0, framed.Length);
+                lock (_writeLock)
+                {
+                    stream.Write(framed, 0, framed.Length);
+                }
             }
             catch { }
         }
@@ -393,35 +496,41 @@ namespace MRUKSpectator.Network
         public void BroadcastPacket(PacketType type, byte[] payload)
         {
             byte[] framed = PacketFramer.WrapPacket(type, payload);
-            foreach (var client in _clients.Values)
+            lock (_writeLock)
             {
-                try
+                foreach (var client in _clients.Values)
                 {
-                    if (client != null && client.Connected)
+                    try
                     {
-                        var stream = client.GetStream();
-                        stream.Write(framed, 0, framed.Length);
+                        if (client != null && client.Connected)
+                        {
+                            var stream = client.GetStream();
+                            stream.Write(framed, 0, framed.Length);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
         }
 
         public void BroadcastPacketExcept(string exceptEndpoint, PacketType type, byte[] payload)
         {
             byte[] framed = PacketFramer.WrapPacket(type, payload);
-            foreach (var kvp in _clients)
+            lock (_writeLock)
             {
-                if (kvp.Key == exceptEndpoint) continue;
-                try
+                foreach (var kvp in _clients)
                 {
-                    if (kvp.Value != null && kvp.Value.Connected)
+                    if (kvp.Key == exceptEndpoint) continue;
+                    try
                     {
-                        var stream = kvp.Value.GetStream();
-                        stream.Write(framed, 0, framed.Length);
+                        if (kvp.Value != null && kvp.Value.Connected)
+                        {
+                            var stream = kvp.Value.GetStream();
+                            stream.Write(framed, 0, framed.Length);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
             }
         }
 
@@ -438,6 +547,30 @@ namespace MRUKSpectator.Network
         public void SendWhiteboardPose(WhiteboardPosePacket pose)
         {
             BroadcastPacket(PacketType.WhiteboardPose, WhiteboardPosePacket.Serialize(pose));
+        }
+
+        public void SendWhiteboardVisibility(bool visible)
+        {
+            _cachedWhiteboardVisible = visible;
+            BroadcastPacket(PacketType.WhiteboardVisibility, new byte[] { visible ? (byte)1 : (byte)0 });
+        }
+
+        public void SendSupervisorState(SupervisorStatePacket state)
+        {
+            BroadcastPacket(PacketType.SupervisorState, SupervisorStatePacket.Serialize(state));
+        }
+
+        public bool HasExternalClientConnected()
+        {
+            foreach (var endpoint in _clients.Keys)
+            {
+                if (!endpoint.StartsWith("127.0.0.1:", StringComparison.Ordinal) &&
+                    !endpoint.StartsWith("[::1]:", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void BroadcastBeacon()

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using Meta.XR;
 using Meta.XR.MRUtilityKit;
 using MRUKSpectator.Network;
 using UnityEngine;
@@ -27,9 +28,25 @@ namespace MRUKSpectator.Markers
 
         [Header("Interaction State")]
         [SerializeField] private bool _placementModeActive = false;
+        [SerializeField] private bool _measureModeActive = true;
 
         private readonly Dictionary<string, NetworkMarker> _markers = new();
+        private readonly List<string> _markerOrder = new();
+        private readonly List<MeasureLineVisual> _measureLines = new();
         private int _markerIndexCounter = 1;
+        private Material _measureLineMaterial;
+        private EnvironmentRaycastManager _envRaycast;
+        private Transform _trackingSpace;
+        private Vector2 _rightClickDownPos;
+        private bool _rightClickTracked;
+
+        private class MeasureLineVisual
+        {
+            public GameObject Root;
+            public LineRenderer Line;
+            public TextMesh Label;
+            public Transform LabelTransform;
+        }
 
         public bool IsPlacementModeActive
         {
@@ -41,6 +58,18 @@ namespace MRUKSpectator.Markers
             }
         }
 
+        public bool IsMeasureModeActive
+        {
+            get => _measureModeActive;
+            set
+            {
+                if (_measureModeActive == value) return;
+                _measureModeActive = value;
+                OnMeasureModeChanged?.Invoke(value);
+                RefreshMeasureLinesVisibility();
+            }
+        }
+
         public Color ActiveColor { get; set; }
         public int MarkerCount => _markers.Count;
         public IReadOnlyCollection<NetworkMarker> Markers => _markers.Values;
@@ -49,6 +78,7 @@ namespace MRUKSpectator.Markers
         public event Action<string> OnMarkerDeleted;
         public event Action OnMarkersCleared;
         public event Action<bool> OnPlacementModeChanged;
+        public event Action<bool> OnMeasureModeChanged;
 
         private void Awake()
         {
@@ -97,11 +127,30 @@ namespace MRUKSpectator.Markers
                 QuestSender.Instance.OnMarkerDeleteReceived -= HandleRemoteDelete;
                 QuestSender.Instance.OnMarkersClearReceived -= HandleRemoteClear;
             }
+
+            ClearMeasureVisuals();
+            if (_measureLineMaterial != null)
+            {
+                Destroy(_measureLineMaterial);
+            }
         }
 
         private void Update()
         {
-            HandlePCInput();
+            if (SpectatorServer.Instance != null)
+            {
+                HandlePCInput();
+            }
+
+            if (QuestSender.Instance != null)
+            {
+                HandleQuestInput();
+            }
+        }
+
+        private void LateUpdate()
+        {
+            UpdateMeasureLines();
         }
 
         private void HandlePCInput()
@@ -127,6 +176,8 @@ namespace MRUKSpectator.Markers
             bool placeModifier = false;
             bool leftClickDown = false;
             bool rightClickDown = false;
+            bool rightClickUp = false;
+            bool toggleMeasure = false;
             Vector2 mouseScreenPos = Vector2.zero;
             bool hasPointerPos = false;
 
@@ -137,12 +188,14 @@ namespace MRUKSpectator.Markers
             {
                 leftClickDown = mouse.leftButton.wasPressedThisFrame;
                 rightClickDown = mouse.rightButton.wasPressedThisFrame;
+                rightClickUp = mouse.rightButton.wasReleasedThisFrame;
                 mouseScreenPos = mouse.position.ReadValue();
                 hasPointerPos = true;
             }
             if (kb != null)
             {
                 placeModifier = kb.leftShiftKey.isPressed || kb.rightShiftKey.isPressed;
+                toggleMeasure = kb.mKey.wasPressedThisFrame;
             }
 #endif
 
@@ -166,12 +219,25 @@ namespace MRUKSpectator.Markers
                 {
                     rightClickDown = Input.GetMouseButtonDown(1);
                 }
+                if (!rightClickUp)
+                {
+                    rightClickUp = Input.GetMouseButtonUp(1);
+                }
+                if (!toggleMeasure)
+                {
+                    toggleMeasure = Input.GetKeyDown(KeyCode.M);
+                }
             }
             catch (InvalidOperationException)
             {
                 // In case legacy input is disabled in Player Settings
             }
 #endif
+
+            if (toggleMeasure)
+            {
+                IsMeasureModeActive = !IsMeasureModeActive;
+            }
 
             if (!hasPointerPos) return;
 
@@ -194,27 +260,103 @@ namespace MRUKSpectator.Markers
                 }
             }
 
-            // Right Click: Add marker on face, or Delete marker if clicked directly on an existing marker
+            // Right Click (quick click, <6px drag): Delete marker if clicked directly on an existing marker
             if (rightClickDown)
             {
-                Ray ray = cam.ScreenPointToRay(mouseScreenPos);
-                if (Physics.Raycast(ray, out RaycastHit hit, 100f, _raycastLayers))
+                _rightClickDownPos = mouseScreenPos;
+                _rightClickTracked = true;
+            }
+            if (rightClickUp && _rightClickTracked)
+            {
+                _rightClickTracked = false;
+                if ((mouseScreenPos - _rightClickDownPos).sqrMagnitude < 36f)
                 {
-                    NetworkMarker marker = hit.collider.GetComponentInParent<NetworkMarker>();
-                    if (marker != null)
+                    Ray ray = cam.ScreenPointToRay(mouseScreenPos);
+                    if (Physics.Raycast(ray, out RaycastHit hit, 100f, _raycastLayers))
                     {
-                        DeleteMarker(marker.MarkerId, broadcast: true);
-                    }
-                    else if (hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.SpectatorWhiteboard>() == null &&
-                             hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.WhiteboardDraggable>() == null)
-                    {
-                        SpawnMarkerAtWorldHit(hit);
+                        NetworkMarker marker = hit.collider.GetComponentInParent<NetworkMarker>();
+                        if (marker != null)
+                        {
+                            DeleteMarker(marker.MarkerId, broadcast: true);
+                        }
                     }
                 }
             }
         }
 
+        private void HandleQuestInput()
+        {
+#if UNITY_ANDROID || UNITY_EDITOR
+            try
+            {
+                if (!OVRInput.GetDown(OVRInput.Button.Two, OVRInput.Controller.RTouch)) return;
+
+                if (_trackingSpace == null)
+                {
+                    var rig = FindAnyObjectByType<OVRCameraRig>();
+                    if (rig != null && rig.trackingSpace != null)
+                    {
+                        _trackingSpace = rig.trackingSpace;
+                    }
+                    else if (Camera.main != null && Camera.main.transform.parent != null)
+                    {
+                        _trackingSpace = Camera.main.transform.parent;
+                    }
+                }
+
+                Vector3 localPos = OVRInput.GetLocalControllerPosition(OVRInput.Controller.RTouch);
+                Quaternion localRot = OVRInput.GetLocalControllerRotation(OVRInput.Controller.RTouch);
+                Vector3 origin = _trackingSpace != null ? _trackingSpace.TransformPoint(localPos) : localPos;
+                Vector3 dir = _trackingSpace != null
+                    ? _trackingSpace.TransformDirection(localRot * Vector3.forward)
+                    : (localRot * Vector3.forward);
+                Ray ray = new Ray(origin, dir);
+
+                if (Physics.Raycast(ray, out RaycastHit hit, 25f, _raycastLayers))
+                {
+                    NetworkMarker existing = hit.collider.GetComponentInParent<NetworkMarker>();
+                    if (existing != null)
+                    {
+                        DeleteMarker(existing.MarkerId, broadcast: true);
+                        return;
+                    }
+                }
+
+                if (_envRaycast == null)
+                {
+                    _envRaycast = FindAnyObjectByType<EnvironmentRaycastManager>();
+                }
+
+                if (_envRaycast != null && EnvironmentRaycastManager.IsSupported &&
+                    _envRaycast.Raycast(ray, out EnvironmentRaycastHit envHit, 12f) &&
+                    envHit.status == EnvironmentRaycastHitStatus.Hit)
+                {
+                    SpawnMarkerAtWorldPointAndNormal(envHit.point, envHit.normal);
+                    return;
+                }
+
+                if (Physics.Raycast(ray, out RaycastHit physHit, 25f, _raycastLayers))
+                {
+                    if (physHit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.SpectatorWhiteboard>() == null &&
+                        physHit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.WhiteboardDraggable>() == null)
+                    {
+                        SpawnMarkerAtWorldPointAndNormal(physHit.point, physHit.normal);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore when OVR runtime is unavailable (e.g., Editor without headset)
+            }
+#endif
+        }
+
         public void SpawnMarkerAtWorldHit(RaycastHit hit)
+        {
+            SpawnMarkerAtWorldPointAndNormal(hit.point, hit.normal);
+        }
+
+        public NetworkMarker SpawnMarkerAtWorldPointAndNormal(Vector3 worldPoint, Vector3 worldNormal, string customLabel = null)
         {
             MRUKRoom room = MRUK.Instance != null ? MRUK.Instance.GetCurrentRoom() : null;
             if (room == null && MRUK.Instance != null && MRUK.Instance.Rooms.Count > 0)
@@ -222,12 +364,14 @@ namespace MRUKSpectator.Markers
                 room = MRUK.Instance.Rooms[0];
             }
 
+            Vector3 safeNormal = worldNormal.sqrMagnitude > 0.0001f ? worldNormal.normalized : Vector3.up;
+
             // Offset 2mm along the surface normal so the puck rests flush against the face
-            Vector3 spawnWorldPos = hit.point + hit.normal * 0.002f;
+            Vector3 spawnWorldPos = worldPoint + safeNormal * 0.002f;
             Vector3 localPos = room != null ? room.transform.InverseTransformPoint(spawnWorldPos) : spawnWorldPos;
 
             // Orient marker's local +Y (up) along the surface normal
-            Quaternion worldRot = Quaternion.FromToRotation(Vector3.up, hit.normal);
+            Quaternion worldRot = Quaternion.FromToRotation(Vector3.up, safeNormal);
             Quaternion localRot = room != null ? Quaternion.Inverse(room.transform.rotation) * worldRot : worldRot;
 
             // Strictly normalize rotation quaternion
@@ -243,7 +387,7 @@ namespace MRUKSpectator.Markers
             }
 
             string id = Guid.NewGuid().ToString("N").Substring(0, 8);
-            string label = $"{_labelPrefix} {_markerIndexCounter++}";
+            string label = string.IsNullOrEmpty(customLabel) ? $"{_labelPrefix} {_markerIndexCounter++}" : customLabel;
 
             MarkerPacket packet = new MarkerPacket
             {
@@ -256,14 +400,20 @@ namespace MRUKSpectator.Markers
             };
 
             // Spawn locally
-            SpawnMarkerFromPacket(packet);
+            NetworkMarker spawned = SpawnMarkerFromPacket(packet);
 
-            // Broadcast to connected Quests
+            // Broadcast across LAN (PC -> Quests or Quest -> PC & other Quests)
             if (SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
             {
                 byte[] payload = MarkerPacket.Serialize(packet);
                 SpectatorServer.Instance.BroadcastPacket(PacketType.SpawnMarker, payload);
             }
+            else if (QuestSender.Instance != null && QuestSender.Instance.IsConnected)
+            {
+                QuestSender.Instance.SendMarkerSpawn(packet);
+            }
+
+            return spawned;
         }
 
         public NetworkMarker SpawnMarkerFromPacket(MarkerPacket packet)
@@ -292,6 +442,8 @@ namespace MRUKSpectator.Markers
 
             marker.Initialize(packet);
             _markers[packet.markerId] = marker;
+            _markerOrder.Add(packet.markerId);
+            RebuildMeasureLines();
 
             Debug.Log($"[SpectatorMarkerManager] Spawned marker '{packet.label}' (ID: {packet.markerId}) at room-local {packet.localPosition}");
             OnMarkerSpawned?.Invoke(marker);
@@ -303,18 +455,27 @@ namespace MRUKSpectator.Markers
             if (_markers.TryGetValue(markerId, out var marker))
             {
                 _markers.Remove(markerId);
+                _markerOrder.Remove(markerId);
                 if (marker != null)
                 {
                     Destroy(marker.gameObject);
                 }
+                RebuildMeasureLines();
 
                 Debug.Log($"[SpectatorMarkerManager] Deleted marker ID: {markerId}");
                 OnMarkerDeleted?.Invoke(markerId);
 
-                if (broadcast && SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
+                if (broadcast)
                 {
-                    byte[] payload = Encoding.UTF8.GetBytes(markerId);
-                    SpectatorServer.Instance.BroadcastPacket(PacketType.DeleteMarker, payload);
+                    if (SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
+                    {
+                        byte[] payload = Encoding.UTF8.GetBytes(markerId);
+                        SpectatorServer.Instance.BroadcastPacket(PacketType.DeleteMarker, payload);
+                    }
+                    else if (QuestSender.Instance != null && QuestSender.Instance.IsConnected)
+                    {
+                        QuestSender.Instance.SendMarkerDelete(markerId);
+                    }
                 }
             }
         }
@@ -329,14 +490,153 @@ namespace MRUKSpectator.Markers
                 }
             }
             _markers.Clear();
+            _markerOrder.Clear();
             _markerIndexCounter = 1;
+            RebuildMeasureLines();
 
             Debug.Log("[SpectatorMarkerManager] Cleared all markers.");
             OnMarkersCleared?.Invoke();
 
-            if (broadcast && SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
+            if (broadcast)
             {
-                SpectatorServer.Instance.BroadcastPacket(PacketType.ClearMarkers, new byte[0]);
+                if (SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
+                {
+                    SpectatorServer.Instance.BroadcastPacket(PacketType.ClearMarkers, new byte[0]);
+                }
+                else if (QuestSender.Instance != null && QuestSender.Instance.IsConnected)
+                {
+                    QuestSender.Instance.SendMarkersClear();
+                }
+            }
+        }
+
+        private void RebuildMeasureLines()
+        {
+            int pairCount = _markerOrder.Count / 2;
+
+            while (_measureLines.Count < pairCount)
+            {
+                _measureLines.Add(CreateMeasureLineVisual(_measureLines.Count));
+            }
+            while (_measureLines.Count > pairCount)
+            {
+                int last = _measureLines.Count - 1;
+                if (_measureLines[last].Root != null)
+                {
+                    Destroy(_measureLines[last].Root);
+                }
+                _measureLines.RemoveAt(last);
+            }
+
+            RefreshMeasureLinesVisibility();
+        }
+
+        private void RefreshMeasureLinesVisibility()
+        {
+            for (int i = 0; i < _measureLines.Count; i++)
+            {
+                if (_measureLines[i].Root != null)
+                {
+                    _measureLines[i].Root.SetActive(_measureModeActive);
+                }
+            }
+        }
+
+        private void ClearMeasureVisuals()
+        {
+            for (int i = 0; i < _measureLines.Count; i++)
+            {
+                if (_measureLines[i].Root != null)
+                {
+                    Destroy(_measureLines[i].Root);
+                }
+            }
+            _measureLines.Clear();
+        }
+
+        private MeasureLineVisual CreateMeasureLineVisual(int index)
+        {
+            if (_measureLineMaterial == null)
+            {
+                Shader shader = Shader.Find("Sprites/Default") ??
+                                Shader.Find("Universal Render Pipeline/Unlit") ??
+                                Shader.Find("Standard");
+                _measureLineMaterial = new Material(shader)
+                {
+                    name = "MarkerMeasureLineMat",
+                    color = new Color(1f, 0.78f, 0.2f, 0.95f)
+                };
+            }
+
+            GameObject root = new GameObject($"MeasureLine_{index}");
+            root.transform.SetParent(transform, false);
+
+            LineRenderer line = root.AddComponent<LineRenderer>();
+            line.useWorldSpace = true;
+            line.positionCount = 2;
+            line.startWidth = 0.008f;
+            line.endWidth = 0.008f;
+            line.sharedMaterial = _measureLineMaterial;
+            line.startColor = new Color(1f, 0.82f, 0.2f, 0.95f);
+            line.endColor = new Color(0f, 0.9f, 1f, 0.95f);
+            line.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            line.receiveShadows = false;
+            line.numCapVertices = 2;
+
+            GameObject labelGo = new GameObject("DistanceLabel");
+            labelGo.transform.SetParent(root.transform, false);
+            TextMesh tm = labelGo.AddComponent<TextMesh>();
+            tm.fontSize = 28;
+            tm.characterSize = 0.014f;
+            tm.anchor = TextAnchor.MiddleCenter;
+            tm.alignment = TextAlignment.Center;
+            tm.color = new Color(1f, 0.92f, 0.55f, 1f);
+            tm.text = "0.00 m";
+
+            return new MeasureLineVisual
+            {
+                Root = root,
+                Line = line,
+                Label = tm,
+                LabelTransform = labelGo.transform
+            };
+        }
+
+        private void UpdateMeasureLines()
+        {
+            if (!_measureModeActive || _measureLines.Count == 0) return;
+
+            Camera cam = Camera.main;
+            int pairCount = Mathf.Min(_measureLines.Count, _markerOrder.Count / 2);
+            for (int i = 0; i < pairCount; i++)
+            {
+                MeasureLineVisual vis = _measureLines[i];
+                if (vis.Root == null) continue;
+
+                string idA = _markerOrder[i * 2];
+                string idB = _markerOrder[i * 2 + 1];
+                if (!_markers.TryGetValue(idA, out var markerA) || markerA == null ||
+                    !_markers.TryGetValue(idB, out var markerB) || markerB == null)
+                {
+                    vis.Root.SetActive(false);
+                    continue;
+                }
+
+                if (!vis.Root.activeSelf) vis.Root.SetActive(true);
+
+                Vector3 posA = markerA.transform.position + markerA.transform.up * 0.025f;
+                Vector3 posB = markerB.transform.position + markerB.transform.up * 0.025f;
+                vis.Line.SetPosition(0, posA);
+                vis.Line.SetPosition(1, posB);
+
+                float dist = Vector3.Distance(posA, posB);
+                Vector3 midpoint = (posA + posB) * 0.5f + Vector3.up * 0.045f;
+                vis.LabelTransform.position = midpoint;
+                if (cam != null)
+                {
+                    vis.LabelTransform.rotation = cam.transform.rotation.normalized;
+                }
+                vis.Label.text = $"{dist:F2} m";
             }
         }
 

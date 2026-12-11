@@ -13,13 +13,18 @@ namespace MRUKSpectator.Network
         ConnectionAck = 3,
         AssignPlayer = 4,
         SpaceSharingData = 5,
+        HandPoseData = 6,
         SpawnMarker = 10,
         DeleteMarker = 11,
         ClearMarkers = 12,
         RequestMarkers = 13,
         WhiteboardDrawLine = 20,
         WhiteboardClear = 21,
-        WhiteboardPose = 22
+        WhiteboardPose = 22,
+        WhiteboardVisibility = 23,
+        SupervisorState = 30,
+        CameraRigPose = 31,
+        CameraFrame = 41
     }
 
     [Serializable]
@@ -288,6 +293,249 @@ namespace MRUKSpectator.Network
                     localPosition = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
                     localRotation = PosePacket.ReadSafeQuaternion(reader),
                     localScale = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle())
+                };
+            }
+        }
+    }
+
+    /// <summary>
+    /// PC supervisor presence: drone pose and pointing beam, all in MRUK room-local space.
+    /// </summary>
+    [Serializable]
+    public struct SupervisorStatePacket
+    {
+        public const byte FlagDroneVisible = 1 << 0;
+        public const byte FlagBeamActive = 1 << 1;
+
+        public Vector3 dronePosition;
+        public Quaternion droneRotation;
+        public byte flags;
+        public byte beamTier; // 1 = Nudge, 2 = Point, 3 = Spotlight
+        public Vector3 beamPoint;
+        public Vector3 beamNormal;
+        public Color32 color;
+
+        public bool DroneVisible => (flags & FlagDroneVisible) != 0;
+        public bool BeamActive => (flags & FlagBeamActive) != 0;
+
+        public static byte[] Serialize(SupervisorStatePacket state)
+        {
+            using (var ms = new MemoryStream(62))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(state.dronePosition.x);
+                writer.Write(state.dronePosition.y);
+                writer.Write(state.dronePosition.z);
+                writer.Write(state.droneRotation.x);
+                writer.Write(state.droneRotation.y);
+                writer.Write(state.droneRotation.z);
+                writer.Write(state.droneRotation.w);
+                writer.Write(state.flags);
+                writer.Write(state.beamTier);
+                writer.Write(state.beamPoint.x);
+                writer.Write(state.beamPoint.y);
+                writer.Write(state.beamPoint.z);
+                writer.Write(state.beamNormal.x);
+                writer.Write(state.beamNormal.y);
+                writer.Write(state.beamNormal.z);
+                writer.Write(state.color.r);
+                writer.Write(state.color.g);
+                writer.Write(state.color.b);
+                writer.Write(state.color.a);
+                return ms.ToArray();
+            }
+        }
+
+        public static SupervisorStatePacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                return new SupervisorStatePacket
+                {
+                    dronePosition = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    droneRotation = PosePacket.ReadSafeQuaternion(reader),
+                    flags = reader.ReadByte(),
+                    beamTier = reader.ReadByte(),
+                    beamPoint = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    beamNormal = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    color = new Color32(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), reader.ReadByte())
+                };
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sent from Quest to PC when the MR user physically grips and repositions the PC Free Rig camera.
+    /// </summary>
+    [Serializable]
+    public struct CameraRigPosePacket
+    {
+        public byte isGrabbed; // 1 = actively held by MR user, 0 = released
+        public Vector3 localPosition;
+        public Quaternion localRotation;
+
+        public bool IsGrabbed => isGrabbed != 0;
+
+        public static byte[] Serialize(CameraRigPosePacket packet)
+        {
+            using (var ms = new MemoryStream(29))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.isGrabbed);
+                writer.Write(packet.localPosition.x);
+                writer.Write(packet.localPosition.y);
+                writer.Write(packet.localPosition.z);
+                writer.Write(packet.localRotation.x);
+                writer.Write(packet.localRotation.y);
+                writer.Write(packet.localRotation.z);
+                writer.Write(packet.localRotation.w);
+                return ms.ToArray();
+            }
+        }
+
+        public static CameraRigPosePacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                return new CameraRigPosePacket
+                {
+                    isGrabbed = reader.ReadByte(),
+                    localPosition = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    localRotation = PosePacket.ReadSafeQuaternion(reader)
+                };
+            }
+        }
+    }
+
+    [Serializable]
+    public struct HandPosePacket
+    {
+        public const byte FlagLeftTracked = 1 << 0;
+        public const byte FlagRightTracked = 1 << 1;
+        public const byte FlagLeftPinching = 1 << 2;
+        public const byte FlagRightPinching = 1 << 3;
+
+        public string playerId;
+        public byte flags;
+        public Vector3 leftLocalPos;
+        public Quaternion leftLocalRot;
+        public Vector3 rightLocalPos;
+        public Quaternion rightLocalRot;
+
+        public bool LeftTracked => (flags & FlagLeftTracked) != 0;
+        public bool RightTracked => (flags & FlagRightTracked) != 0;
+        public bool LeftPinching => (flags & FlagLeftPinching) != 0;
+        public bool RightPinching => (flags & FlagRightPinching) != 0;
+
+        public static byte[] Serialize(HandPosePacket packet)
+        {
+            using (var ms = new MemoryStream(80))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.playerId ?? "Player_1");
+                writer.Write(packet.flags);
+                writer.Write(packet.leftLocalPos.x);
+                writer.Write(packet.leftLocalPos.y);
+                writer.Write(packet.leftLocalPos.z);
+                writer.Write(packet.leftLocalRot.x);
+                writer.Write(packet.leftLocalRot.y);
+                writer.Write(packet.leftLocalRot.z);
+                writer.Write(packet.leftLocalRot.w);
+                writer.Write(packet.rightLocalPos.x);
+                writer.Write(packet.rightLocalPos.y);
+                writer.Write(packet.rightLocalPos.z);
+                writer.Write(packet.rightLocalRot.x);
+                writer.Write(packet.rightLocalRot.y);
+                writer.Write(packet.rightLocalRot.z);
+                writer.Write(packet.rightLocalRot.w);
+                return ms.ToArray();
+            }
+        }
+
+        public static HandPosePacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                return new HandPosePacket
+                {
+                    playerId = reader.ReadString(),
+                    flags = reader.ReadByte(),
+                    leftLocalPos = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    leftLocalRot = PosePacket.ReadSafeQuaternion(reader),
+                    rightLocalPos = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    rightLocalRot = PosePacket.ReadSafeQuaternion(reader)
+                };
+            }
+        }
+    }
+
+    [Serializable]
+    public struct CameraFramePacket
+    {
+        public string playerId;
+        public Vector3 camLocalPos;
+        public Quaternion camLocalRot;
+        public float verticalFovDegrees;
+        public float aspect;
+        public byte[] jpegBytes;
+
+        public static byte[] Serialize(CameraFramePacket packet)
+        {
+            int jpegLen = packet.jpegBytes != null ? packet.jpegBytes.Length : 0;
+            using (var ms = new MemoryStream(64 + jpegLen))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.playerId ?? "Player_1");
+                writer.Write(packet.camLocalPos.x);
+                writer.Write(packet.camLocalPos.y);
+                writer.Write(packet.camLocalPos.z);
+                writer.Write(packet.camLocalRot.x);
+                writer.Write(packet.camLocalRot.y);
+                writer.Write(packet.camLocalRot.z);
+                writer.Write(packet.camLocalRot.w);
+                writer.Write(packet.verticalFovDegrees);
+                writer.Write(packet.aspect);
+                writer.Write(jpegLen);
+                if (jpegLen > 0)
+                {
+                    writer.Write(packet.jpegBytes, 0, jpegLen);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static CameraFramePacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                string playerId = reader.ReadString();
+                Vector3 camPos = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                Quaternion camRot = PosePacket.ReadSafeQuaternion(reader);
+                float vFov = reader.ReadSingle();
+                float aspect = reader.ReadSingle();
+                int jpegLen = reader.ReadInt32();
+                if (jpegLen < 0 || jpegLen > 8 * 1024 * 1024)
+                {
+                    throw new InvalidDataException($"Invalid CameraFrame JPEG size: {jpegLen}");
+                }
+                byte[] jpegBytes = jpegLen > 0 ? reader.ReadBytes(jpegLen) : Array.Empty<byte>();
+                if (jpegBytes.Length != jpegLen)
+                {
+                    throw new EndOfStreamException("Truncated CameraFrame JPEG payload");
+                }
+
+                return new CameraFramePacket
+                {
+                    playerId = playerId,
+                    camLocalPos = camPos,
+                    camLocalRot = camRot,
+                    verticalFovDegrees = vFov,
+                    aspect = aspect,
+                    jpegBytes = jpegBytes
                 };
             }
         }

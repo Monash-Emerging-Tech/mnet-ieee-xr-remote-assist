@@ -48,6 +48,8 @@ namespace MRUKSpectator.Network
         public event Action<WhiteboardLinePacket> OnWhiteboardLineReceived;
         public event Action OnWhiteboardClearReceived;
         public event Action<WhiteboardPosePacket> OnWhiteboardPoseReceived;
+        public event Action<bool> OnWhiteboardVisibilityReceived;
+        public event Action<SupervisorStatePacket> OnSupervisorStateReceived;
 
         private string _resolvedPcIp = "";
         private TcpClient _tcpClient;
@@ -56,14 +58,20 @@ namespace MRUKSpectator.Network
         private Thread _networkWorkerThread;
         private volatile bool _shouldStop;
         private float _lastPoseTime;
+        private float _lastHandPoseTime;
         private string _cachedRoomJson = "";
         private SpaceSharingDataPacket? _cachedSpaceSharingPacket;
+
+        private OVRHand _leftHand;
+        private OVRHand _rightHand;
+        private Transform _trackingSpace;
 
         private bool _hasRoleAssigned;
         private bool _hasLoadedSharedSpace;
         private bool _hasTriggeredHostLoad;
         private Color32 _playerColor = new Color32(0, 229, 255, 255);
 
+        private readonly object _sendLock = new();
         private readonly ConcurrentQueue<AssignPlayerPacket> _assignPlayerQueue = new();
         private readonly ConcurrentQueue<SpaceSharingDataPacket> _spaceSharingQueue = new();
         private readonly ConcurrentQueue<string> _fallbackRoomJsonQueue = new();
@@ -73,6 +81,8 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<WhiteboardLinePacket> _whiteboardLineQueue = new();
         private readonly ConcurrentQueue<bool> _whiteboardClearQueue = new();
         private readonly ConcurrentQueue<WhiteboardPosePacket> _whiteboardPoseQueue = new();
+        private readonly ConcurrentQueue<bool> _whiteboardVisibilityQueue = new();
+        private readonly ConcurrentQueue<SupervisorStatePacket> _supervisorStateQueue = new();
 
         private void Awake()
         {
@@ -92,6 +102,16 @@ namespace MRUKSpectator.Network
             if (!TryGetComponent<MRUKSpectator.Markers.SpectatorMarkerManager>(out _))
             {
                 gameObject.AddComponent<MRUKSpectator.Markers.SpectatorMarkerManager>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.Supervisor.SupervisorPresenceView>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Supervisor.SupervisorPresenceView>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.RealityCapture.QuestRealityCapture>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.RealityCapture.QuestRealityCapture>();
             }
         }
 
@@ -327,6 +347,24 @@ namespace MRUKSpectator.Network
                 OnWhiteboardPoseReceived?.Invoke(pose);
             }
 
+            while (_whiteboardVisibilityQueue.TryDequeue(out var wbVisible))
+            {
+                OnWhiteboardVisibilityReceived?.Invoke(wbVisible);
+            }
+
+            // Supervisor state is a continuous stream, so only the newest packet matters
+            bool hasSupervisorState = false;
+            SupervisorStatePacket latestSupervisorState = default;
+            while (_supervisorStateQueue.TryDequeue(out var supervisorState))
+            {
+                latestSupervisorState = supervisorState;
+                hasSupervisorState = true;
+            }
+            if (hasSupervisorState)
+            {
+                OnSupervisorStateReceived?.Invoke(latestSupervisorState);
+            }
+
             // Stream continuous 60Hz pose to PC
             if (!IsConnected || _headTransform == null) return;
 
@@ -335,6 +373,13 @@ namespace MRUKSpectator.Network
             {
                 _lastPoseTime = Time.time;
                 SendCurrentPose();
+            }
+
+            // Stream 30Hz hand/controller poses to PC
+            if (Time.time - _lastHandPoseTime >= 1f / 30f)
+            {
+                _lastHandPoseTime = Time.time;
+                SendCurrentHandPoses();
             }
         }
 
@@ -448,6 +493,135 @@ namespace MRUKSpectator.Network
             }
         }
 
+        private void SendCurrentHandPoses()
+        {
+            try
+            {
+                AutoDetectHandsAndTrackingSpace();
+                MRUKRoom room = MRUKSpectator.Supervisor.SupervisorRoomSpace.GetActiveRoom();
+
+                byte flags = 0;
+                Vector3 leftWorldPos = Vector3.zero;
+                Quaternion leftWorldRot = Quaternion.identity;
+                Vector3 rightWorldPos = Vector3.zero;
+                Quaternion rightWorldRot = Quaternion.identity;
+
+                if (TryGetHandOrControllerPose(_leftHand, OVRInput.Controller.LTouch, out leftWorldPos, out leftWorldRot, out bool leftPinch))
+                {
+                    flags |= HandPosePacket.FlagLeftTracked;
+                    if (leftPinch) flags |= HandPosePacket.FlagLeftPinching;
+                }
+
+                if (TryGetHandOrControllerPose(_rightHand, OVRInput.Controller.RTouch, out rightWorldPos, out rightWorldRot, out bool rightPinch))
+                {
+                    flags |= HandPosePacket.FlagRightTracked;
+                    if (rightPinch) flags |= HandPosePacket.FlagRightPinching;
+                }
+
+                if (flags == 0) return;
+
+                HandPosePacket packet = new HandPosePacket
+                {
+                    playerId = _playerId,
+                    flags = flags,
+                    leftLocalPos = MRUKSpectator.Supervisor.SupervisorRoomSpace.WorldToLocalPoint(room, leftWorldPos),
+                    leftLocalRot = MRUKSpectator.Supervisor.SupervisorRoomSpace.WorldToLocalRotation(room, leftWorldRot),
+                    rightLocalPos = MRUKSpectator.Supervisor.SupervisorRoomSpace.WorldToLocalPoint(room, rightWorldPos),
+                    rightLocalRot = MRUKSpectator.Supervisor.SupervisorRoomSpace.WorldToLocalRotation(room, rightWorldRot)
+                };
+
+                SendHandPose(packet);
+            }
+            catch (Exception)
+            {
+                // Ignore transient hand/controller read errors
+            }
+        }
+
+        private void AutoDetectHandsAndTrackingSpace()
+        {
+            if (_trackingSpace == null)
+            {
+                OVRCameraRig rig = FindAnyObjectByType<OVRCameraRig>();
+                if (rig != null && rig.trackingSpace != null)
+                {
+                    _trackingSpace = rig.trackingSpace;
+                }
+                else if (_headTransform != null && _headTransform.parent != null)
+                {
+                    _trackingSpace = _headTransform.parent;
+                }
+            }
+
+            if (_leftHand != null && _rightHand != null) return;
+
+            var hands = FindObjectsByType<OVRHand>();
+            foreach (var h in hands)
+            {
+                if (h == null) continue;
+                try
+                {
+                    if (h.GetHand() == OVRPlugin.Hand.HandLeft ||
+                        h.gameObject.name.IndexOf("Left", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (_leftHand == null) _leftHand = h;
+                    }
+                    else if (h.GetHand() == OVRPlugin.Hand.HandRight ||
+                             h.gameObject.name.IndexOf("Right", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (_rightHand == null) _rightHand = h;
+                    }
+                }
+                catch
+                {
+                    if (h.gameObject.name.IndexOf("Left", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (_leftHand == null) _leftHand = h;
+                    }
+                    else if (h.gameObject.name.IndexOf("Right", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (_rightHand == null) _rightHand = h;
+                    }
+                }
+            }
+        }
+
+        private bool TryGetHandOrControllerPose(OVRHand hand, OVRInput.Controller controller, out Vector3 worldPos, out Quaternion worldRot, out bool isPinching)
+        {
+            worldPos = Vector3.zero;
+            worldRot = Quaternion.identity;
+            isPinching = false;
+
+            if (hand != null && hand.IsTracked)
+            {
+                Transform handRef = hand.PointerPose != null ? hand.PointerPose : hand.transform;
+                worldPos = handRef.position;
+                worldRot = handRef.rotation;
+                isPinching = hand.GetFingerIsPinching(OVRHand.HandFinger.Index);
+                return true;
+            }
+
+            if (OVRInput.IsControllerConnected(controller) && OVRInput.GetControllerPositionTracked(controller))
+            {
+                Vector3 localPos = OVRInput.GetLocalControllerPosition(controller);
+                Quaternion localRot = OVRInput.GetLocalControllerRotation(controller);
+                if (_trackingSpace != null)
+                {
+                    worldPos = _trackingSpace.TransformPoint(localPos);
+                    worldRot = _trackingSpace.rotation * localRot;
+                }
+                else
+                {
+                    worldPos = localPos;
+                    worldRot = localRot;
+                }
+                isPinching = OVRInput.Get(OVRInput.Button.PrimaryIndexTrigger, controller);
+                return true;
+            }
+
+            return false;
+        }
+
         private void SendPacket(PacketType type, byte[] payload)
         {
             if (_networkStream == null || !IsConnected) return;
@@ -455,7 +629,11 @@ namespace MRUKSpectator.Network
             try
             {
                 byte[] framed = PacketFramer.WrapPacket(type, payload);
-                _networkStream.Write(framed, 0, framed.Length);
+                lock (_sendLock)
+                {
+                    if (_networkStream == null || !IsConnected) return;
+                    _networkStream.Write(framed, 0, framed.Length);
+                }
             }
             catch (Exception)
             {
@@ -615,6 +793,15 @@ namespace MRUKSpectator.Network
                                 WhiteboardPosePacket wbPose = WhiteboardPosePacket.Deserialize(payload);
                                 _whiteboardPoseQueue.Enqueue(wbPose);
                                 break;
+
+                            case PacketType.WhiteboardVisibility:
+                                bool wbVis = payload != null && payload.Length > 0 && payload[0] != 0;
+                                _whiteboardVisibilityQueue.Enqueue(wbVis);
+                                break;
+
+                            case PacketType.SupervisorState:
+                                _supervisorStateQueue.Enqueue(SupervisorStatePacket.Deserialize(payload));
+                                break;
                         }
                     }
                     else
@@ -653,6 +840,41 @@ namespace MRUKSpectator.Network
         public void SendWhiteboardPose(WhiteboardPosePacket pose)
         {
             SendPacket(PacketType.WhiteboardPose, WhiteboardPosePacket.Serialize(pose));
+        }
+
+        public void SendWhiteboardVisibility(bool visible)
+        {
+            SendPacket(PacketType.WhiteboardVisibility, new byte[] { visible ? (byte)1 : (byte)0 });
+        }
+
+        public void SendHandPose(HandPosePacket packet)
+        {
+            SendPacket(PacketType.HandPoseData, HandPosePacket.Serialize(packet));
+        }
+
+        public void SendCameraFrame(CameraFramePacket packet)
+        {
+            SendPacket(PacketType.CameraFrame, CameraFramePacket.Serialize(packet));
+        }
+
+        public void SendMarkerSpawn(MarkerPacket marker)
+        {
+            SendPacket(PacketType.SpawnMarker, MarkerPacket.Serialize(marker));
+        }
+
+        public void SendMarkerDelete(string markerId)
+        {
+            SendPacket(PacketType.DeleteMarker, Encoding.UTF8.GetBytes(markerId ?? string.Empty));
+        }
+
+        public void SendMarkersClear()
+        {
+            SendPacket(PacketType.ClearMarkers, Array.Empty<byte>());
+        }
+
+        public void SendCameraRigPose(CameraRigPosePacket packet)
+        {
+            SendPacket(PacketType.CameraRigPose, CameraRigPosePacket.Serialize(packet));
         }
 
         public void ConfigureHeadsetEffectsAndOcclusion()

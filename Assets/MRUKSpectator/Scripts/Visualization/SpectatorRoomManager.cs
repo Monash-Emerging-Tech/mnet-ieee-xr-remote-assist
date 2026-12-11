@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Meta.XR.MRUtilityKit;
 using MRUKSpectator.CameraController;
 using MRUKSpectator.Network;
+using MRUKSpectator.Supervisor;
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Serialization;
@@ -33,6 +34,7 @@ namespace MRUKSpectator.Visualization
         public bool HasRoomLoaded { get; private set; }
         public int AnchorCount { get; private set; }
         public Vector3 RoomSize => _roomBounds.size;
+        public Bounds RoomBounds => _roomBounds;
         public bool IsCeilingHidden => _isCeilingHidden;
 
         public Color RoomMeshColor
@@ -62,9 +64,34 @@ namespace MRUKSpectator.Visualization
             Instance = this;
             _isCeilingHidden = _hideCeilingByDefault;
 
+            if (MRUK.Instance != null && MRUK.Instance.SceneSettings != null)
+            {
+                MRUK.Instance.SceneSettings.LoadSceneOnStartup = false;
+            }
+
             if (!TryGetComponent<MRUKSpectator.Markers.SpectatorMarkerManager>(out _))
             {
                 gameObject.AddComponent<MRUKSpectator.Markers.SpectatorMarkerManager>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.Supervisor.SupervisorController>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Supervisor.SupervisorController>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.RealityCapture.SpectatorCameraStreamManager>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.RealityCapture.SpectatorCameraStreamManager>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.Simulation.SpectatorMockQuestSimulator>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Simulation.SpectatorMockQuestSimulator>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.UI.SpectatorCollaborationHUD>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.UI.SpectatorCollaborationHUD>();
             }
         }
 
@@ -74,6 +101,8 @@ namespace MRUKSpectator.Visualization
             {
                 SpectatorServer.Instance.OnRoomJsonReceived += HandleRoomJsonReceived;
                 SpectatorServer.Instance.OnPoseReceived += HandlePoseReceived;
+                SpectatorServer.Instance.OnHandPoseReceived += HandleHandPoseReceived;
+                SpectatorServer.Instance.OnCameraFrameReceived += HandleCameraFrameReceived;
             }
         }
 
@@ -83,6 +112,8 @@ namespace MRUKSpectator.Visualization
             {
                 SpectatorServer.Instance.OnRoomJsonReceived -= HandleRoomJsonReceived;
                 SpectatorServer.Instance.OnPoseReceived -= HandlePoseReceived;
+                SpectatorServer.Instance.OnHandPoseReceived -= HandleHandPoseReceived;
+                SpectatorServer.Instance.OnCameraFrameReceived -= HandleCameraFrameReceived;
             }
         }
 
@@ -181,6 +212,8 @@ namespace MRUKSpectator.Visualization
 
             foreach (var anchor in room.Anchors)
             {
+                if (anchor.HasAnyLabel(MRUKAnchor.SceneLabels.GLOBAL_MESH)) continue;
+
                 Transform visualTransform = anchor.transform.Find("SpectatorVisual");
                 GameObject visualGo;
                 if (visualTransform != null)
@@ -632,7 +665,40 @@ namespace MRUKSpectator.Visualization
                 _players[id] = marker;
             }
 
-            marker.UpdateTargetPose(pose.position, pose.rotation);
+            MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
+            Vector3 worldPos = SupervisorRoomSpace.LocalToWorldPoint(room, pose.position);
+            Quaternion worldRot = SupervisorRoomSpace.LocalToWorldRotation(room, pose.rotation);
+            marker.UpdateTargetPose(worldPos, worldRot);
+        }
+
+        private void HandleHandPoseReceived(HandPosePacket handPose)
+        {
+            string id = string.IsNullOrEmpty(handPose.playerId) ? "Player_1" : handPose.playerId;
+            if (!_players.TryGetValue(id, out PlayerAvatarMarker marker))
+            {
+                marker = CreatePlayerAvatar(id);
+                _players[id] = marker;
+            }
+
+            MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
+            marker.UpdateHandPoses(
+                handPose.LeftTracked,
+                SupervisorRoomSpace.LocalToWorldPoint(room, handPose.leftLocalPos),
+                SupervisorRoomSpace.LocalToWorldRotation(room, handPose.leftLocalRot),
+                handPose.LeftPinching,
+                handPose.RightTracked,
+                SupervisorRoomSpace.LocalToWorldPoint(room, handPose.rightLocalPos),
+                SupervisorRoomSpace.LocalToWorldRotation(room, handPose.rightLocalRot),
+                handPose.RightPinching);
+        }
+
+        private void HandleCameraFrameReceived(CameraFramePacket frame)
+        {
+            string id = string.IsNullOrEmpty(frame.playerId) ? "Player_1" : frame.playerId;
+            if (_players.TryGetValue(id, out PlayerAvatarMarker marker))
+            {
+                marker.SetFrustum(frame.verticalFovDegrees, frame.aspect, true);
+            }
         }
 
         private static readonly Color[] PlayerColorPalette = new Color[]
