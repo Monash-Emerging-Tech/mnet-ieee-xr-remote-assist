@@ -105,17 +105,19 @@ namespace MRUKSpectator.Editor
         [MenuItem("MRUK Spectator/2. Create Spectator Quest Scene", priority = 2)]
         public static void CreateSpectatorQuestScene()
         {
-            // Clone from basic MRUKBase scene which already has working OVRCameraRig and MRUK
-            string baseScenePath = "Assets/MRUKSamples/Basic/MRUKBase.unity";
-            if (!File.Exists(baseScenePath))
+            if (!File.Exists(QuestScenePath))
             {
-                Debug.LogError($"[SpectatorSceneCreator] Base scene not found: {baseScenePath}");
-                return;
-            }
+                string baseScenePath = "Assets/MRUKSamples/Basic/MRUKBase.unity";
+                if (!File.Exists(baseScenePath))
+                {
+                    Debug.LogError($"[SpectatorSceneCreator] Quest scene missing and template scene not found: {baseScenePath}");
+                    return;
+                }
 
-            Directory.CreateDirectory(Path.GetDirectoryName(QuestScenePath));
-            AssetDatabase.CopyAsset(baseScenePath, QuestScenePath);
-            AssetDatabase.Refresh();
+                Directory.CreateDirectory(Path.GetDirectoryName(QuestScenePath));
+                AssetDatabase.CopyAsset(baseScenePath, QuestScenePath);
+                AssetDatabase.Refresh();
+            }
 
             var scene = EditorSceneManager.OpenScene(QuestScenePath, OpenSceneMode.Single);
 

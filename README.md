@@ -63,7 +63,6 @@ Target applications:
 - [Assets/MRUKSpectator/Scripts/Whiteboard/](./Assets/MRUKSpectator/Scripts/Whiteboard/) & [Markers/](./Assets/MRUKSpectator/Scripts/Markers/) — Synced 6DoF whiteboard, 3D markers, and tape measure
 - [Assets/MRUKSpectator/Scripts/Simulation/](./Assets/MRUKSpectator/Scripts/Simulation/) — `F2` No-Quest loopback simulator
 - [Assets/SplashScreen/](./Assets/SplashScreen/) — Team MNET branding and splash assets
-- [Assets/MRUKSamples/](./Assets/MRUKSamples/) — Upstream Meta MRUK reference assets (retained for scene/material dependencies)
 
 ---
 
@@ -80,6 +79,14 @@ Target applications:
 
 ## Version History
 
-- **v0.3 (Current WIP)** — Prototype GPU volumetric TSDF fusion, edge-preserving depth filter, incremental Marching Cubes, room-boundary clipping, and projective keyframe texturing.
+- **v0.3 (`feature/3d-projection` WIP)** — Prototype GPU volumetric TSDF fusion, edge-preserving depth filter, incremental Marching Cubes, room-boundary clipping, and projective keyframe texturing.
 - **v0.2** — Replaced drone with 1:1 grabbable Camera Rig, added PC Free Rig / 1st-Person POV switcher, synced whiteboard visibility toggle, conflict-free navigation, tracked hands + camera frustum, 3D tape measure, and `F2` loopback simulator.
 - **v0.1** — Initial MRUK room scan serialization, TCP/UDP auto-discovery, 3D markers, and shared whiteboard over LAN.
+
+---
+
+## References & Used Code
+
+- **Meta `Unity-MRUtilityKitSample`** ([github.com/oculus-samples/Unity-MRUtilityKitSample](https://github.com/oculus-samples/Unity-MRUtilityKitSample), MIT License) — Initial Unity/MRUK project template, `WorldLockTint.cs` (relocated to [Assets/MRUKSpectator/Scripts/Visualization/WorldLockTint.cs](./Assets/MRUKSpectator/Scripts/Visualization/WorldLockTint.cs)), and sample room data `SceneWithRoom1.json` (used as `Assets/MRUKSpectator/Resources/SpectatorSampleRoom.json` for the `F2` loopback simulator).
+- **Meta XR Core SDK & MR Utility Kit (`207.0.0`)** — Scene API (`MRUK`, `MRUKRoom`, `MRUKAnchor`), `EnvironmentDepthManager`, and `PassthroughCameraAccess`.
+- **Paul Bourke Marching Cubes Lookup Tables** — Standard 256-configuration edge and triangle tables used in `MarchingCubesTables.cs` on the `feature/3d-projection` branch.

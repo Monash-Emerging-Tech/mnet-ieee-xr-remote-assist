@@ -93,7 +93,3 @@ packages-lock.json
 
 # Build backup folders
 /Il2CppBackup/
-
-# Meta Quest agentic tooling: keep VS Code/Cursor workspace recommendations
-!.vscode/extensions.json
-!.vscode/mcp.json
