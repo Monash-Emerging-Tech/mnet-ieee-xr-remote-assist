@@ -1,0 +1,308 @@
+#pragma kernel ClearChunk
+#pragma kernel FilterDepth
+#pragma kernel IntegrateActiveChunks
+#pragma kernel CopyRgbToKeyframeSlice
+#pragma kernel CopyDepthToKeyframeSlice
+
+static const uint CHUNK_SIZE = 32u;
+static const uint CHUNK_VOXEL_COUNT = 32768u; // 32^3
+static const uint DIR_X = 64u;
+static const uint DIR_Y = 32u;
+static const uint DIR_Z = 64u;
+
+// Packed voxel format:
+//   .x bits [0..15]  = signed 16-bit TSDF in [-1, 1] * 32767
+//   .x bits [16..31] = unsigned 16-bit TSDF weight (0..1024)
+//   .y bits [0..7]   = sRGB R (0..255)
+//   .y bits [8..15]  = sRGB G (0..255)
+//   .y bits [16..23] = sRGB B (0..255)
+//   .y bits [24..31] = Color weight (0..255)
+RWStructuredBuffer<uint2> _VoxelPool;
+
+// ClearChunk uniforms
+uint _ClearChunkSlot;
+
+// Depth filtering inputs/outputs
+uint _DepthWidth;
+uint _DepthHeight;
+float _DepthEdgeSigma;
+StructuredBuffer<uint> _RawPackedDepthMm;
+RWStructuredBuffer<float> _FilteredDepthMeters;
+
+// RGB projection + texture
+uint _HasRgb;
+float4x4 _RgbRoomToUv;
+Texture2D<float4> _RgbTexture;
+SamplerState sampler_LinearClamp;
+
+// Depth projection uniforms
+float4x4 _DepthRoomToClip;
+float4 _DepthZParams;
+float4 _SensorOriginLocal;
+
+// TSDF volume uniforms
+float _VoxelSize;
+float _TruncationDist;
+float _MaxWeight;
+float _MaxIntegrationDepth;
+static const float WEIGHT_SCALE = 16.0f;
+
+// Room boundary clipping
+uint _UseRoomClip;
+float4 _RoomClipMin;
+float4 _RoomClipMax;
+
+// Keyframe copy uniforms
+uint _KeyframeSlice;
+uint _KeyframeRgbWidth;
+uint _KeyframeRgbHeight;
+uint _KeyframeDepthWidth;
+uint _KeyframeDepthHeight;
+RWTexture2DArray<float4> _KeyframeRgbArray;
+RWTexture2DArray<float> _KeyframeDepthArray;
+
+// Batch chunk list for IntegrateActiveChunks
+// Each int4: (chunkX, chunkY, chunkZ, chunkSlot)
+uint _BatchChunkCount;
+StructuredBuffer<int4> _BatchChunkInfos;
+
+float ReadRawDepthMeters(int x, int y)
+{
+    if (x < 0 || y < 0 || x >= (int)_DepthWidth || y >= (int)_DepthHeight)
+    {
+        return 0.0f;
+    }
+
+    uint idx = (uint)y * _DepthWidth + (uint)x;
+    uint packed = _RawPackedDepthMm[idx >> 1u];
+    uint mm = ((idx & 1u) == 0u) ? (packed & 0xFFFFu) : (packed >> 16u);
+    return (mm > 0u) ? ((float)mm * 0.001f) : 0.0f;
+}
+
+float LinearToSrgbByte(float lin)
+{
+    lin = saturate(lin);
+    float srgb = (lin <= 0.0031308f) ? (lin * 12.92f) : (1.055f * pow(max(lin, 1e-5f), 1.0f / 2.4f) - 0.055f);
+    return saturate(srgb);
+}
+
+[numthreads(64, 1, 1)]
+void ClearChunk(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= CHUNK_VOXEL_COUNT) return;
+    _VoxelPool[_ClearChunkSlot * CHUNK_VOXEL_COUNT + idx] = uint2(0x00007FFFu, 0u);
+}
+
+[numthreads(8, 8, 1)]
+void FilterDepth(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _DepthWidth || id.y >= _DepthHeight) return;
+
+    int cx = (int)id.x;
+    int cy = (int)id.y;
+    uint outIdx = id.y * _DepthWidth + id.x;
+
+    float dCenter = ReadRawDepthMeters(cx, cy);
+    if (dCenter <= 0.05f)
+    {
+        _FilteredDepthMeters[outIdx] = 0.0f;
+        return;
+    }
+
+    // Reject isolated flying pixels near silhouettes
+    uint valid3x3 = 0u;
+    [unroll]
+    for (int ny = -1; ny <= 1; ny++)
+    {
+        [unroll]
+        for (int nx = -1; nx <= 1; nx++)
+        {
+            if (nx == 0 && ny == 0) continue;
+            float dn = ReadRawDepthMeters(cx + nx, cy + ny);
+            if (dn > 0.05f && abs(dn - dCenter) <= _DepthEdgeSigma)
+            {
+                valid3x3++;
+            }
+        }
+    }
+    if (valid3x3 < 2u)
+    {
+        _FilteredDepthMeters[outIdx] = 0.0f;
+        return;
+    }
+
+    // 5x5 Edge-preserving bilateral depth filter (rejects noise while keeping sharp silhouettes)
+    float sumWeight = 0.0f;
+    float sumDepth = 0.0f;
+    float depthSigmaSq = max(1e-5f, _DepthEdgeSigma * _DepthEdgeSigma);
+
+    [unroll]
+    for (int oy = -2; oy <= 2; oy++)
+    {
+        [unroll]
+        for (int ox = -2; ox <= 2; ox++)
+        {
+            float dn = ReadRawDepthMeters(cx + ox, cy + oy);
+            if (dn <= 0.05f) continue;
+
+            float dd = abs(dn - dCenter);
+            if (dd > _DepthEdgeSigma * 1.5f) continue;
+
+            float spatialSq = (float)(ox * ox + oy * oy);
+            float w = exp(-spatialSq / 4.5f - (dd * dd) / (2.0f * depthSigmaSq));
+
+            sumWeight += w;
+            sumDepth += dn * w;
+        }
+    }
+
+    _FilteredDepthMeters[outIdx] = (sumWeight > 1e-4f) ? (sumDepth / sumWeight) : dCenter;
+}
+
+[numthreads(8, 8, 8)]
+void IntegrateActiveChunks(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID)
+{
+    uint batchIdx = groupId.x / 4u;
+    if (batchIdx >= _BatchChunkCount) return;
+
+    uint subX = groupId.x % 4u;
+    uint lx = subX * 8u + gtId.x;
+    uint ly = groupId.y * 8u + gtId.y;
+    uint lz = groupId.z * 8u + gtId.z;
+    if (lx >= CHUNK_SIZE || ly >= CHUNK_SIZE || lz >= CHUNK_SIZE) return;
+
+    int4 chunkInfo = _BatchChunkInfos[batchIdx];
+    int chunkSlot = chunkInfo.w;
+    if (chunkSlot < 0) return;
+
+    int3 globalVoxel = chunkInfo.xyz * (int)CHUNK_SIZE + int3((int)lx, (int)ly, (int)lz);
+    float3 voxelLocalPos = ((float3)globalVoxel + 0.5f) * _VoxelSize;
+
+    if (_UseRoomClip != 0u)
+    {
+        if (voxelLocalPos.x < _RoomClipMin.x || voxelLocalPos.x > _RoomClipMax.x ||
+            voxelLocalPos.y < _RoomClipMin.y || voxelLocalPos.y > _RoomClipMax.y ||
+            voxelLocalPos.z < _RoomClipMin.z || voxelLocalPos.z > _RoomClipMax.z)
+        {
+            return;
+        }
+    }
+
+    // Project room-local voxel into depth camera clip space
+    float4 clipPos = mul(_DepthRoomToClip, float4(voxelLocalPos, 1.0f));
+    if (clipPos.w <= 0.05f) return;
+
+    float2 uv = (clipPos.xy / clipPos.w + 1.0f) * 0.5f;
+    if (uv.x < 0.02f || uv.x > 0.98f || uv.y < 0.02f || uv.y > 0.98f) return;
+
+    float ndcZ = clipPos.z / clipPos.w;
+    float denom = ndcZ + _DepthZParams.y;
+    if (abs(denom) < 1e-6f) return;
+    float voxelDepth = _DepthZParams.x / denom;
+    if (!isfinite(voxelDepth) || voxelDepth < 0.12f || voxelDepth > _MaxIntegrationDepth) return;
+
+    // Sample nearest filtered depth + check discontinuity guard against 1-px neighbor
+    int px = clamp((int)floor(uv.x * (float)_DepthWidth), 0, (int)_DepthWidth - 1);
+    int py = clamp((int)floor(uv.y * (float)_DepthHeight), 0, (int)_DepthHeight - 1);
+    float dCenter = _FilteredDepthMeters[(uint)py * _DepthWidth + (uint)px];
+    if (dCenter <= 0.12f || dCenter > _MaxIntegrationDepth) return;
+
+    // Reject steep grazing/silhouette pixels where adjacent depth jumps sharply
+    float dRight = _FilteredDepthMeters[(uint)py * _DepthWidth + (uint)min(px + 1, (int)_DepthWidth - 1)];
+    float dUp = _FilteredDepthMeters[(uint)min(py + 1, (int)_DepthHeight - 1) * _DepthWidth + (uint)px];
+    float maxJump = max(0.045f, dCenter * 0.035f);
+    if ((dRight > 0.05f && abs(dRight - dCenter) > maxJump) ||
+        (dUp > 0.05f && abs(dUp - dCenter) > maxJump))
+    {
+        return;
+    }
+
+    float sdf = dCenter - voxelDepth;
+    if (sdf < -_TruncationDist) return;
+
+    float tsdfNew = clamp(sdf / _TruncationDist, -1.0f, 1.0f);
+
+    // Inverse-square distance weighting: immediate close surfaces solidify rapidly; far/noisy guesses decay
+    float wNew = clamp(0.95f / max(0.35f, voxelDepth * voxelDepth), 0.15f, 1.25f);
+
+    uint poolIndex = (uint)chunkSlot * CHUNK_VOXEL_COUNT + (lz * 1024u + ly * 32u + lx);
+    uint2 packed = _VoxelPool[poolIndex];
+
+    int rawTsdfInt = (int)(packed.x & 0xFFFFu);
+    if (rawTsdfInt >= 32768) rawTsdfInt -= 65536;
+    float tsdfOld = (float)rawTsdfInt / 32767.0f;
+    float wOld = (float)((packed.x >> 16u) & 0xFFFFu) / WEIGHT_SCALE;
+
+    float wSum = wOld + wNew;
+    float tsdfFused = (wOld * tsdfOld + wNew * tsdfNew) / max(1e-4f, wSum);
+    float wStored = min(_MaxWeight, wSum);
+
+    int packedTsdf = clamp((int)round(clamp(tsdfFused, -1.0f, 1.0f) * 32767.0f), -32767, 32767);
+    uint loWord = (uint)(packedTsdf & 0xFFFF);
+    uint hiWord = clamp((uint)round(wStored * WEIGHT_SCALE), 1u, 1024u);
+    uint newWordX = loWord | (hiWord << 16u);
+
+    uint newWordY = packed.y;
+    if (_HasRgb != 0u && abs(sdf) <= _TruncationDist * 0.9f)
+    {
+        float4 rgbH = mul(_RgbRoomToUv, float4(voxelLocalPos, 1.0f));
+        if (rgbH.z > 0.08f)
+        {
+            float2 rgbUv = rgbH.xy / rgbH.z;
+            if (rgbUv.x > 0.01f && rgbUv.x < 0.99f && rgbUv.y > 0.01f && rgbUv.y < 0.99f)
+            {
+                float3 linSample = _RgbTexture.SampleLevel(sampler_LinearClamp, rgbUv, 0).rgb;
+                float3 srgbSample = float3(
+                    LinearToSrgbByte(linSample.r),
+                    LinearToSrgbByte(linSample.g),
+                    LinearToSrgbByte(linSample.b));
+
+                float3 colOld = float3(
+                    (float)(packed.y & 0xFFu) / 255.0f,
+                    (float)((packed.y >> 8u) & 0xFFu) / 255.0f,
+                    (float)((packed.y >> 16u) & 0xFFu) / 255.0f);
+                float cwOld = (float)((packed.y >> 24u) & 0xFFu);
+                float distInvSq = clamp(1.0f / max(0.25f, voxelDepth * voxelDepth), 0.15f, 4.0f);
+                float cwNew = saturate(1.0f - abs(sdf) / _TruncationDist) * distInvSq + 0.25f;
+
+                float cwSum = max(1e-4f, cwOld + cwNew);
+                float3 colFused = (cwOld > 0.01f) ? ((colOld * cwOld + srgbSample * cwNew) / cwSum) : srgbSample;
+                float cwStored = min(8.0f, cwSum);
+
+                uint r8 = clamp((uint)round(colFused.r * 255.0f), 0u, 255u);
+                uint g8 = clamp((uint)round(colFused.g * 255.0f), 0u, 255u);
+                uint b8 = clamp((uint)round(colFused.b * 255.0f), 0u, 255u);
+                uint w8 = clamp((uint)round(cwStored), 1u, 255u);
+                newWordY = r8 | (g8 << 8u) | (b8 << 16u) | (w8 << 24u);
+            }
+        }
+    }
+
+    _VoxelPool[poolIndex] = uint2(newWordX, newWordY);
+}
+
+[numthreads(8, 8, 1)]
+void CopyRgbToKeyframeSlice(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _KeyframeRgbWidth || id.y >= _KeyframeRgbHeight) return;
+
+    float2 uv = float2(((float)id.x + 0.5f) / (float)_KeyframeRgbWidth,
+                       ((float)id.y + 0.5f) / (float)_KeyframeRgbHeight);
+    float3 lin = _RgbTexture.SampleLevel(sampler_LinearClamp, uv, 0).rgb;
+    float3 srgb = float3(
+        LinearToSrgbByte(lin.r),
+        LinearToSrgbByte(lin.g),
+        LinearToSrgbByte(lin.b));
+    _KeyframeRgbArray[uint3(id.xy, _KeyframeSlice)] = float4(srgb, 1.0f);
+}
+
+[numthreads(8, 8, 1)]
+void CopyDepthToKeyframeSlice(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _KeyframeDepthWidth || id.y >= _KeyframeDepthHeight) return;
+
+    uint sx = min((uint)floor(((float)id.x + 0.5f) / (float)_KeyframeDepthWidth * (float)_DepthWidth), _DepthWidth - 1u);
+    uint sy = min((uint)floor(((float)id.y + 0.5f) / (float)_KeyframeDepthHeight * (float)_DepthHeight), _DepthHeight - 1u);
+    _KeyframeDepthArray[uint3(id.xy, _KeyframeSlice)] = _FilteredDepthMeters[sy * _DepthWidth + sx];
+}

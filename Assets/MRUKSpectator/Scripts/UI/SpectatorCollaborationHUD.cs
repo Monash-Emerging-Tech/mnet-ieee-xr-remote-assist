@@ -32,6 +32,11 @@ namespace MRUKSpectator.UI
         private Text _supervisorStatusText;
         private Text _simBtnText;
         private Image _simBtnImage;
+        private Text _scanBtnText;
+        private Image _scanBtnImage;
+        private Text _voxelBtnText;
+        private Text _toggleMeshBtnText;
+        private Image _toggleMeshBtnImage;
         private Text _measureBtnText;
         private Image _measureBtnImage;
         private Text _markerModeBtnText;
@@ -96,6 +101,8 @@ namespace MRUKSpectator.UI
 
         private void HandleHotkeys()
         {
+            bool scanTogglePressed = false;
+            bool voxelTogglePressed = false;
             bool whiteboardTogglePressed = false;
             bool viewTogglePressed = false;
 
@@ -103,6 +110,8 @@ namespace MRUKSpectator.UI
             var kb = Keyboard.current;
             if (kb != null)
             {
+                scanTogglePressed = kb.cKey.wasPressedThisFrame;
+                voxelTogglePressed = kb.vKey.wasPressedThisFrame;
                 whiteboardTogglePressed = kb.bKey.wasPressedThisFrame;
                 viewTogglePressed = kb.tabKey.wasPressedThisFrame;
             }
@@ -110,12 +119,22 @@ namespace MRUKSpectator.UI
 #if ENABLE_LEGACY_INPUT_MANAGER
             try
             {
+                if (!scanTogglePressed) scanTogglePressed = Input.GetKeyDown(KeyCode.C);
+                if (!voxelTogglePressed) voxelTogglePressed = Input.GetKeyDown(KeyCode.V);
                 if (!whiteboardTogglePressed) whiteboardTogglePressed = Input.GetKeyDown(KeyCode.B);
                 if (!viewTogglePressed) viewTogglePressed = Input.GetKeyDown(KeyCode.Tab);
             }
             catch (InvalidOperationException) { }
 #endif
 
+            if (scanTogglePressed)
+            {
+                SpectatorTsdfManager.Instance?.ToggleScanning();
+            }
+            if (voxelTogglePressed)
+            {
+                SpectatorTsdfManager.Instance?.CycleVoxelResolution();
+            }
             if (whiteboardTogglePressed)
             {
                 SpectatorWhiteboard.Instance?.ToggleVisibility(true);
@@ -198,7 +217,7 @@ namespace MRUKSpectator.UI
             povImgGo.AddComponent<PipClickHandler>().Initialize(_fullScreenPovImage);
 
             _fullScreenPovHint = CreateText(_fullScreenPovBackdrop.transform, "FpvWaitingText",
-                "Waiting for Quest Camera Feed...\n(Press [F2] to Simulate or switch to POV: 3D Scene)", 16, FontStyle.Bold, textSecondary, 0);
+                "Waiting for Quest Camera Feed...\n(Press [F2] to Simulate or switch to POV: 3D Mesh)", 16, FontStyle.Bold, textSecondary, 0);
             RectTransform fpvHintRt = _fullScreenPovHint.GetComponent<RectTransform>();
             fpvHintRt.anchorMin = Vector2.zero;
             fpvHintRt.anchorMax = Vector2.one;
@@ -252,7 +271,7 @@ namespace MRUKSpectator.UI
             _fpvSourceRow = CreateRow(_dockPanel.transform, "FpvSourceRow", 6, 28);
             Button fpvFeedBtn = CreateButton(_fpvSourceRow.transform, "BtnFpvFeed", "POV: Camera Feed", out _, out _fpvFeedBtnImage);
             fpvFeedBtn.onClick.AddListener(() => OrbitCameraController.Instance?.SetViewMode(PcViewMode.FirstPersonCameraFeed));
-            Button fpv3DBtn = CreateButton(_fpvSourceRow.transform, "BtnFpv3D", "POV: 3D Scene", out _, out _fpv3DBtnImage);
+            Button fpv3DBtn = CreateButton(_fpvSourceRow.transform, "BtnFpv3D", "POV: 3D Mesh", out _, out _fpv3DBtnImage);
             fpv3DBtn.onClick.AddListener(() => OrbitCameraController.Instance?.SetViewMode(PcViewMode.FirstPerson3D));
             _fpvSourceRow.SetActive(false);
 
@@ -283,14 +302,34 @@ namespace MRUKSpectator.UI
             _pipPlaceholderText.alignment = TextAnchor.MiddleCenter;
 
             CreateText(_dockPanel.transform, "PipHint", "Click Quest feed to drop 3D marker on real object", 10, FontStyle.Italic, textSecondary, 16);
-            _realityStatusText = CreateText(_dockPanel.transform, "RealityStatus", "Stream: Offline | Tape: ON", 11, FontStyle.Normal, textSecondary, 18);
+            _realityStatusText = CreateText(_dockPanel.transform, "RealityStatus", "TSDF (1.5cm): 0/512 chunks | 0.0k tris", 11, FontStyle.Normal, textSecondary, 18);
             _supervisorStatusText = CreateText(_dockPanel.transform, "SupervisorStatus", "Rig: Visible [H] | Beam: Point [1/2/3] | Hold [Space]", 11, FontStyle.Normal, textSecondary, 18);
 
-            // Row 1: Simulator + Tape Measure
+            // Row 1: Simulator + TSDF Scan Toggle
             GameObject row1 = CreateRow(_dockPanel.transform, "DockRow1", 6, 32);
             Button simBtn = CreateButton(row1.transform, "BtnSimulate", "Simulate Quest [F2]", out _simBtnText, out _simBtnImage);
             simBtn.onClick.AddListener(() => SpectatorMockQuestSimulator.Instance?.ToggleSimulation());
-            Button measureBtn = CreateButton(row1.transform, "BtnMeasure", "Tape Measure [M]: ON", out _measureBtnText, out _measureBtnImage);
+            Button scanBtn = CreateButton(row1.transform, "BtnScanTsdf", "3D Scan [C]: ON", out _scanBtnText, out _scanBtnImage);
+            scanBtn.onClick.AddListener(() => SpectatorTsdfManager.Instance?.ToggleScanning());
+
+            // Row 2: Voxel Resolution + Hide/Show 3D Mesh
+            GameObject row2 = CreateRow(_dockPanel.transform, "DockRow2", 6, 32);
+            Button voxelBtn = CreateButton(row2.transform, "BtnVoxelSize", "Voxel: 1.5cm [V]", out _voxelBtnText, out _);
+            voxelBtn.onClick.AddListener(() => SpectatorTsdfManager.Instance?.CycleVoxelResolution());
+            Button meshVisBtn = CreateButton(row2.transform, "BtnToggleMesh", "Hide 3D Mesh", out _toggleMeshBtnText, out _toggleMeshBtnImage);
+            meshVisBtn.onClick.AddListener(() =>
+            {
+                if (SpectatorTsdfManager.Instance != null)
+                {
+                    SpectatorTsdfManager.Instance.SetMeshVisible(!SpectatorTsdfManager.Instance.IsMeshVisible);
+                }
+            });
+
+            // Row 3: Clear 3D Mesh + Tape Measure
+            GameObject row3 = CreateRow(_dockPanel.transform, "DockRow3", 6, 32);
+            Button clearMeshBtn = CreateButton(row3.transform, "BtnClearMesh", "Clear 3D Mesh", out _, out _);
+            clearMeshBtn.onClick.AddListener(() => SpectatorTsdfManager.Instance?.ClearVolume(true));
+            Button measureBtn = CreateButton(row3.transform, "BtnMeasure", "Tape Measure [M]: ON", out _measureBtnText, out _measureBtnImage);
             measureBtn.onClick.AddListener(() =>
             {
                 if (SpectatorMarkerManager.Instance != null)
@@ -299,9 +338,9 @@ namespace MRUKSpectator.UI
                 }
             });
 
-            // Row 2: Marker Mode + Clear Markers
-            GameObject row2 = CreateRow(_dockPanel.transform, "DockRow2", 6, 32);
-            Button markerBtn = CreateButton(row2.transform, "BtnMarkerMode", "Place Marker Mode", out _markerModeBtnText, out _markerModeBtnImage);
+            // Row 4: Marker Mode + Clear Markers
+            GameObject row4 = CreateRow(_dockPanel.transform, "DockRow4", 6, 32);
+            Button markerBtn = CreateButton(row4.transform, "BtnMarkerMode", "Place Marker Mode", out _markerModeBtnText, out _markerModeBtnImage);
             markerBtn.onClick.AddListener(() =>
             {
                 if (SpectatorMarkerManager.Instance != null)
@@ -309,14 +348,14 @@ namespace MRUKSpectator.UI
                     SpectatorMarkerManager.Instance.IsPlacementModeActive = !SpectatorMarkerManager.Instance.IsPlacementModeActive;
                 }
             });
-            Button clearMarkersBtn = CreateButton(row2.transform, "BtnClearMarkers", "Clear Markers", out _, out _);
+            Button clearMarkersBtn = CreateButton(row4.transform, "BtnClearMarkers", "Clear Markers", out _, out _);
             clearMarkersBtn.onClick.AddListener(() => SpectatorMarkerManager.Instance?.ClearAllMarkers(true));
 
-            // Row 3: Whiteboard Visibility (synced to Quest) + Clear Whiteboard
-            GameObject row3 = CreateRow(_dockPanel.transform, "DockRow3", 6, 32);
-            Button wbVisBtn = CreateButton(row3.transform, "BtnToggleWhiteboard", "Hide Whiteboard [B]", out _whiteboardBtnText, out _whiteboardBtnImage);
+            // Row 5: Whiteboard Visibility (synced to Quest) + Clear Whiteboard
+            GameObject row5 = CreateRow(_dockPanel.transform, "DockRow5", 6, 32);
+            Button wbVisBtn = CreateButton(row5.transform, "BtnToggleWhiteboard", "Hide Whiteboard [B]", out _whiteboardBtnText, out _whiteboardBtnImage);
             wbVisBtn.onClick.AddListener(() => SpectatorWhiteboard.Instance?.ToggleVisibility(true));
-            Button wbClearBtn = CreateButton(row3.transform, "BtnClearWhiteboard", "Clear Whiteboard", out _, out _);
+            Button wbClearBtn = CreateButton(row5.transform, "BtnClearWhiteboard", "Clear Whiteboard", out _, out _);
             wbClearBtn.onClick.AddListener(() => SpectatorWhiteboard.Instance?.Clear(true));
 
             CreateText(_dockPanel.transform, "NavHint", "Drag: Orbit | WASD/QE: Move | Scroll: Zoom | F: Focus", 10, FontStyle.Normal, textSecondary, 16);
@@ -325,6 +364,7 @@ namespace MRUKSpectator.UI
         private void RefreshUI()
         {
             var camMgr = SpectatorCameraStreamManager.Instance;
+            var tsdf = SpectatorTsdfManager.Instance;
             var sim = SpectatorMockQuestSimulator.Instance;
             var markerMgr = SpectatorMarkerManager.Instance;
             var sup = SupervisorController.Instance;
@@ -344,6 +384,17 @@ namespace MRUKSpectator.UI
             if (_simBtnText != null) _simBtnText.text = isSimulating ? "Stop Simulator [F2]" : "Simulate Quest [F2]";
             if (_simBtnImage != null) _simBtnImage.color = isSimulating ? _btnActive : _btnNormal;
 
+            bool scanOn = tsdf == null || tsdf.IsScanningEnabled;
+            if (_scanBtnText != null) _scanBtnText.text = scanOn ? "3D Scan [C]: ON" : "3D Scan [C]: PAUSED";
+            if (_scanBtnImage != null) _scanBtnImage.color = scanOn ? _btnActive : _btnNormal;
+
+            float voxelCm = tsdf != null ? tsdf.VoxelSizeMeters * 100f : 1.5f;
+            if (_voxelBtnText != null) _voxelBtnText.text = $"Voxel: {voxelCm:F1}cm [V]";
+
+            bool meshVisible = tsdf == null || tsdf.IsMeshVisible;
+            if (_toggleMeshBtnText != null) _toggleMeshBtnText.text = meshVisible ? "Hide 3D Mesh" : "Show 3D Mesh";
+            if (_toggleMeshBtnImage != null) _toggleMeshBtnImage.color = meshVisible ? _btnNormal : _btnActive;
+
             bool measureOn = markerMgr != null && markerMgr.IsMeasureModeActive;
             if (_measureBtnText != null) _measureBtnText.text = measureOn ? "Tape Measure [M]: ON" : "Tape Measure [M]: OFF";
             if (_measureBtnImage != null) _measureBtnImage.color = measureOn ? _btnActive : _btnNormal;
@@ -358,7 +409,10 @@ namespace MRUKSpectator.UI
 
             if (_realityStatusText != null)
             {
-                _realityStatusText.text = $"Camera: {(hasLivePip ? "LIVE" : "Offline")} | Tape: {(measureOn ? "ON" : "OFF")}";
+                int chunks = tsdf != null ? tsdf.AllocatedChunkCount : 0;
+                int maxChunks = tsdf != null ? tsdf.MaxChunkCount : SpectatorTsdfManager.MaxChunks;
+                float trisK = tsdf != null ? tsdf.TotalTriangleCount * 0.001f : 0f;
+                _realityStatusText.text = $"TSDF ({voxelCm:F1}cm): {chunks}/{maxChunks} chunks | {trisK:F1}k tris";
             }
 
             if (_supervisorStatusText != null && sup != null)

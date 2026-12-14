@@ -31,7 +31,9 @@ namespace MRUKSpectator.Network
         public event Action<WhiteboardPosePacket> OnWhiteboardPoseReceived;
         public event Action<bool> OnWhiteboardVisibilityReceived;
         public event Action<HandPosePacket> OnHandPoseReceived;
+        public event Action<DepthFramePacket> OnDepthFrameReceived;
         public event Action<CameraFramePacket> OnCameraFrameReceived;
+        public event Action OnTsdfClearReceived;
         public event Action<CameraRigPosePacket> OnCameraRigPoseReceived;
 
         public bool IsRunning { get; private set; }
@@ -66,8 +68,11 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<WhiteboardPosePacket> _whiteboardPoseQueue = new();
         private readonly ConcurrentQueue<bool> _whiteboardVisibilityQueue = new();
         private readonly ConcurrentQueue<HandPosePacket> _handPoseQueue = new();
+        private readonly ConcurrentQueue<DepthFramePacket> _depthFrameQueue = new();
         private readonly ConcurrentQueue<CameraFramePacket> _cameraFrameQueue = new();
+        private readonly ConcurrentQueue<bool> _tsdfClearQueue = new();
         private readonly ConcurrentQueue<CameraRigPosePacket> _cameraRigPoseQueue = new();
+        private readonly Dictionary<string, DepthFramePacket> _latestDepthFrames = new();
         private readonly Dictionary<string, CameraFramePacket> _latestCameraFrames = new();
 
         private static readonly Color32[] PlayerColorPalette = new Color32[]
@@ -214,6 +219,25 @@ namespace MRUKSpectator.Network
             while (_handPoseQueue.TryDequeue(out var handPose))
             {
                 OnHandPoseReceived?.Invoke(handPose);
+            }
+
+            while (_tsdfClearQueue.TryDequeue(out _))
+            {
+                OnTsdfClearReceived?.Invoke();
+            }
+
+            _latestDepthFrames.Clear();
+            while (_depthFrameQueue.TryDequeue(out var depthFrame))
+            {
+                string key = string.IsNullOrEmpty(depthFrame.playerId) ? "Player_1" : depthFrame.playerId;
+                _latestDepthFrames[key] = depthFrame;
+            }
+            if (_latestDepthFrames.Count > 0)
+            {
+                foreach (var depthFrame in _latestDepthFrames.Values)
+                {
+                    OnDepthFrameReceived?.Invoke(depthFrame);
+                }
             }
 
             bool hasRigPose = false;
@@ -409,6 +433,18 @@ namespace MRUKSpectator.Network
                                     _handPoseQueue.Enqueue(handPose);
                                     break;
 
+                                case PacketType.DepthFrame:
+                                    DepthFramePacket depthFrame = DepthFramePacket.Deserialize(payload);
+                                    if (string.IsNullOrEmpty(depthFrame.playerId) || depthFrame.playerId == "Player_1")
+                                    {
+                                        if (_clientPlayerIds.TryGetValue(endpoint, out var actualId))
+                                        {
+                                            depthFrame.playerId = actualId;
+                                        }
+                                    }
+                                    _depthFrameQueue.Enqueue(depthFrame);
+                                    break;
+
                                 case PacketType.CameraFrame:
                                     CameraFramePacket camFrame = CameraFramePacket.Deserialize(payload);
                                     if (string.IsNullOrEmpty(camFrame.playerId) || camFrame.playerId == "Player_1")
@@ -419,6 +455,15 @@ namespace MRUKSpectator.Network
                                         }
                                     }
                                     _cameraFrameQueue.Enqueue(camFrame);
+                                    break;
+
+                                case PacketType.TsdfControl:
+                                    TsdfControlPacket tsdfCtrl = TsdfControlPacket.Deserialize(payload);
+                                    if (tsdfCtrl.command == TsdfControlPacket.CmdClearVolume)
+                                    {
+                                        _tsdfClearQueue.Enqueue(true);
+                                        BroadcastPacketExcept(endpoint, PacketType.TsdfControl, payload);
+                                    }
                                     break;
 
                                 case PacketType.CameraRigPose:
@@ -558,6 +603,15 @@ namespace MRUKSpectator.Network
         public void SendSupervisorState(SupervisorStatePacket state)
         {
             BroadcastPacket(PacketType.SupervisorState, SupervisorStatePacket.Serialize(state));
+        }
+
+        public void SendTsdfControl(byte command, byte param)
+        {
+            BroadcastPacket(PacketType.TsdfControl, TsdfControlPacket.Serialize(new TsdfControlPacket
+            {
+                command = command,
+                param = param
+            }));
         }
 
         public bool HasExternalClientConnected()

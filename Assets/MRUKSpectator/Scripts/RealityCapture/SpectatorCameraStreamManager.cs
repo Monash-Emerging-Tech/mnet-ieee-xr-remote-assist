@@ -1,7 +1,10 @@
 using System;
 using Meta.XR.MRUtilityKit;
+using MRUKSpectator.Markers;
 using MRUKSpectator.Network;
 using MRUKSpectator.Supervisor;
+using MRUKSpectator.Visualization;
+using MRUKSpectator.Whiteboard;
 using UnityEngine;
 
 namespace MRUKSpectator.RealityCapture
@@ -102,7 +105,57 @@ namespace MRUKSpectator.RealityCapture
             Vector3 worldDir = worldRot * new Vector3(x, y, 1f).normalized;
             Ray ray = new Ray(worldOrigin, worldDir);
 
-            return Physics.Raycast(ray, out hit, 25f, ~0, QueryTriggerInteraction.Ignore);
+            RaycastHit[] hits = Physics.RaycastAll(ray, 25f, ~0, QueryTriggerInteraction.Ignore);
+            if (hits == null || hits.Length == 0) return false;
+
+            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+            for (int i = 0; i < hits.Length; i++)
+            {
+                Collider col = hits[i].collider;
+                if (col == null) continue;
+                if (col.GetComponentInParent<NetworkMarker>() != null ||
+                    col.GetComponentInParent<SpectatorWhiteboard>() != null ||
+                    col.GetComponentInParent<WhiteboardDraggable>() != null ||
+                    col.GetComponentInParent<PlayerAvatarMarker>() != null)
+                {
+                    continue;
+                }
+
+                hit = hits[i];
+                return true;
+            }
+
+            return false;
+        }
+
+        public bool TryGetLatestRgbProjection(out Matrix4x4 rgbRoomToUv, out Vector3 camLocalPos)
+        {
+            rgbRoomToUv = Matrix4x4.identity;
+            camLocalPos = Vector3.zero;
+            if (!HasLivePipFrame) return false;
+
+            camLocalPos = LatestCameraFrame.camLocalPos;
+            if (LatestCameraFrame.hasRgbRoomToUv != 0)
+            {
+                rgbRoomToUv = LatestCameraFrame.rgbRoomToUv;
+                return true;
+            }
+
+            // Fallback synthesis for older Quest APKs without per-frame rgbRoomToUv
+            float vFov = LatestCameraFrame.verticalFovDegrees > 1f ? LatestCameraFrame.verticalFovDegrees : 68f;
+            float aspect = LatestCameraFrame.aspect > 0.1f ? LatestCameraFrame.aspect : (4f / 3f);
+            float halfTanY = Mathf.Tan(vFov * 0.5f * Mathf.Deg2Rad);
+            float halfTanX = halfTanY * aspect;
+
+            Matrix4x4 uvProj = Matrix4x4.identity;
+            uvProj.m00 = 0.5f / halfTanX;
+            uvProj.m02 = 0.5f;
+            uvProj.m11 = 0.5f / halfTanY;
+            uvProj.m12 = 0.5f;
+
+            Matrix4x4 roomToCam = Matrix4x4.TRS(LatestCameraFrame.camLocalPos, LatestCameraFrame.camLocalRot, Vector3.one).inverse;
+            rgbRoomToUv = uvProj * roomToCam;
+            return true;
         }
     }
 }

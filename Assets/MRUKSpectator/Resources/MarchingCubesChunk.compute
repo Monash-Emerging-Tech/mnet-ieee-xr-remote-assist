@@ -1,0 +1,301 @@
+#pragma kernel ResetBatchCounts
+#pragma kernel MarchDirtyChunks
+
+static const uint CHUNK_SIZE = 32u;
+static const uint CHUNK_VOXEL_COUNT = 32768u;
+static const uint DIR_X = 64u;
+static const uint DIR_Y = 32u;
+static const uint DIR_Z = 64u;
+
+struct McVertex
+{
+    float3 pos;
+    float3 normal;
+    uint colorRgba;
+};
+
+StructuredBuffer<uint2> _VoxelPool;
+StructuredBuffer<int> _ChunkDirectory;
+StructuredBuffer<int> _EdgeTable;
+StructuredBuffer<int> _TriTable;
+
+int _MinChunkX;
+int _MinChunkY;
+int _MinChunkZ;
+float _VoxelSize;
+float _MinSurfaceWeight;
+uint _BatchChunkCount;
+uint _MaxTrisPerChunk;
+uint _UseRoomClip;
+float4 _RoomClipMin;
+float4 _RoomClipMax;
+StructuredBuffer<int4> _BatchChunkInfos;
+
+RWStructuredBuffer<uint> _BatchTriCounts;
+RWStructuredBuffer<McVertex> _BatchVertices;
+
+static const int3 kCornerOffsets[8] =
+{
+    int3(0, 0, 0),
+    int3(1, 0, 0),
+    int3(1, 0, 1),
+    int3(0, 0, 1),
+    int3(0, 1, 0),
+    int3(1, 1, 0),
+    int3(1, 1, 1),
+    int3(0, 1, 1)
+};
+
+static const int2 kEdgeCorners[12] =
+{
+    int2(0, 1),
+    int2(1, 2),
+    int2(2, 3),
+    int2(3, 0),
+    int2(4, 5),
+    int2(5, 6),
+    int2(6, 7),
+    int2(7, 4),
+    int2(0, 4),
+    int2(1, 5),
+    int2(2, 6),
+    int2(3, 7)
+};
+
+int DivFloor32(int v)
+{
+    return (v >= 0) ? (v >> 5) : ((v - 31) / 32);
+}
+
+bool TrySampleVoxel(int3 globalVoxel, out float tsdf, out float weight, out float4 colorWeight)
+{
+    int3 chunkCoord = int3(DivFloor32(globalVoxel.x), DivFloor32(globalVoxel.y), DivFloor32(globalVoxel.z));
+    int3 dirCoord = chunkCoord - int3(_MinChunkX, _MinChunkY, _MinChunkZ);
+    if (dirCoord.x < 0 || dirCoord.y < 0 || dirCoord.z < 0 ||
+        dirCoord.x >= (int)DIR_X || dirCoord.y >= (int)DIR_Y || dirCoord.z >= (int)DIR_Z)
+    {
+        tsdf = 1.0f;
+        weight = 0.0f;
+        colorWeight = float4(0, 0, 0, 0);
+        return false;
+    }
+
+    uint dirIdx = ((uint)dirCoord.z * DIR_Y + (uint)dirCoord.y) * DIR_X + (uint)dirCoord.x;
+    int chunkSlot = _ChunkDirectory[dirIdx];
+    if (chunkSlot < 0)
+    {
+        tsdf = 1.0f;
+        weight = 0.0f;
+        colorWeight = float4(0, 0, 0, 0);
+        return false;
+    }
+
+    int3 localCoord = globalVoxel - chunkCoord * (int)CHUNK_SIZE;
+    uint poolIdx = (uint)chunkSlot * CHUNK_VOXEL_COUNT +
+                   ((uint)localCoord.z * 1024u + (uint)localCoord.y * 32u + (uint)localCoord.x);
+    uint2 packed = _VoxelPool[poolIdx];
+
+    int rawTsdfInt = (int)(packed.x & 0xFFFFu);
+    if (rawTsdfInt >= 32768) rawTsdfInt -= 65536;
+    tsdf = (float)rawTsdfInt / 32767.0f;
+    weight = (float)((packed.x >> 16u) & 0xFFFFu) / 16.0f;
+
+    colorWeight = float4(
+        (float)(packed.y & 0xFFu) / 255.0f,
+        (float)((packed.y >> 8u) & 0xFFu) / 255.0f,
+        (float)((packed.y >> 16u) & 0xFFu) / 255.0f,
+        (float)((packed.y >> 24u) & 0xFFu));
+    return weight >= _MinSurfaceWeight;
+}
+
+float SampleTsdfGradientComponent(int3 gPos, int3 axisOffset, float centerTsdf)
+{
+    float tp, wp, tm, wm;
+    float4 dummy;
+    bool okP = TrySampleVoxel(gPos + axisOffset, tp, wp, dummy);
+    bool okM = TrySampleVoxel(gPos - axisOffset, tm, wm, dummy);
+    if (okP && okM) return (tp - tm) * 0.5f;
+    if (okP) return (tp - centerTsdf);
+    if (okM) return (centerTsdf - tm);
+    return 0.0f;
+}
+
+float3 ComputeCornerNormal(int3 gPos, float centerTsdf)
+{
+    float3 grad = float3(
+        SampleTsdfGradientComponent(gPos, int3(1, 0, 0), centerTsdf),
+        SampleTsdfGradientComponent(gPos, int3(0, 1, 0), centerTsdf),
+        SampleTsdfGradientComponent(gPos, int3(0, 0, 1), centerTsdf));
+    float lenSq = dot(grad, grad);
+    return (lenSq > 1e-8f) ? (grad * rsqrt(lenSq)) : float3(0.0f, 1.0f, 0.0f);
+}
+
+uint PackRgba8(float3 col)
+{
+    uint r = clamp((uint)round(saturate(col.r) * 255.0f), 0u, 255u);
+    uint g = clamp((uint)round(saturate(col.g) * 255.0f), 0u, 255u);
+    uint b = clamp((uint)round(saturate(col.b) * 255.0f), 0u, 255u);
+    return r | (g << 8u) | (b << 16u) | (0xFFu << 24u);
+}
+
+[numthreads(16, 1, 1)]
+void ResetBatchCounts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < 16u)
+    {
+        _BatchTriCounts[id.x] = 0u;
+    }
+}
+
+[numthreads(8, 8, 8)]
+void MarchDirtyChunks(uint3 groupId : SV_GroupID, uint3 gtId : SV_GroupThreadID)
+{
+    uint batchIdx = groupId.x / 4u;
+    if (batchIdx >= _BatchChunkCount) return;
+
+    uint subX = groupId.x % 4u;
+    uint lx = subX * 8u + gtId.x;
+    uint ly = groupId.y * 8u + gtId.y;
+    uint lz = groupId.z * 8u + gtId.z;
+    if (lx >= CHUNK_SIZE || ly >= CHUNK_SIZE || lz >= CHUNK_SIZE) return;
+
+    int4 chunkInfo = _BatchChunkInfos[batchIdx];
+    int3 baseVoxel = chunkInfo.xyz * (int)CHUNK_SIZE + int3((int)lx, (int)ly, (int)lz);
+
+    if (_UseRoomClip != 0u)
+    {
+        float3 cellCenter = ((float3)baseVoxel + 1.0f) * _VoxelSize;
+        if (cellCenter.x < _RoomClipMin.x || cellCenter.x > _RoomClipMax.x ||
+            cellCenter.y < _RoomClipMin.y || cellCenter.y > _RoomClipMax.y ||
+            cellCenter.z < _RoomClipMin.z || cellCenter.z > _RoomClipMax.z)
+        {
+            return;
+        }
+    }
+
+    float cornerTsdf[8];
+    float4 cornerColW[8];
+    float cornerW;
+    uint cubeIndex = 0u;
+
+    [unroll]
+    for (int i = 0; i < 8; i++)
+    {
+        if (!TrySampleVoxel(baseVoxel + kCornerOffsets[i], cornerTsdf[i], cornerW, cornerColW[i]))
+        {
+            return;
+        }
+        if (cornerTsdf[i] < 0.0f)
+        {
+            cubeIndex |= (1u << (uint)i);
+        }
+    }
+
+    int edgeMask = _EdgeTable[cubeIndex];
+    if (edgeMask == 0) return;
+
+    // Count triangles emitted for this cell before allocating output slice
+    int triTableBase = (int)cubeIndex * 16;
+    uint triCount = 0u;
+    [unroll]
+    for (int t = 0; t < 15; t += 3)
+    {
+        if (_TriTable[triTableBase + t] < 0) break;
+        triCount++;
+    }
+    if (triCount == 0u) return;
+
+    uint triStartIdx = 0u;
+    InterlockedAdd(_BatchTriCounts[batchIdx], triCount, triStartIdx);
+    if (triStartIdx >= _MaxTrisPerChunk) return;
+
+    uint writableTris = min(triCount, _MaxTrisPerChunk - triStartIdx);
+
+    float3 cornerPos[8];
+    float3 cornerNormal[8];
+    [unroll]
+    for (int c = 0; c < 8; c++)
+    {
+        int3 gp = baseVoxel + kCornerOffsets[c];
+        cornerPos[c] = ((float3)gp + 0.5f) * _VoxelSize;
+        cornerNormal[c] = ComputeCornerNormal(gp, cornerTsdf[c]);
+    }
+
+    McVertex edgeVerts[12];
+    [unroll]
+    for (int e = 0; e < 12; e++)
+    {
+        if ((edgeMask & (1 << e)) == 0)
+        {
+            edgeVerts[e].pos = float3(0, 0, 0);
+            edgeVerts[e].normal = float3(0, 1, 0);
+            edgeVerts[e].colorRgba = 0xFFFFFFFFu;
+            continue;
+        }
+
+        int i0 = kEdgeCorners[e].x;
+        int i1 = kEdgeCorners[e].y;
+        float v0 = cornerTsdf[i0];
+        float v1 = cornerTsdf[i1];
+        float denom = v1 - v0;
+        float alpha = (abs(denom) > 1e-5f) ? saturate(-v0 / denom) : 0.5f;
+
+        float3 p = lerp(cornerPos[i0], cornerPos[i1], alpha);
+        float3 n = lerp(cornerNormal[i0], cornerNormal[i1], alpha);
+        float nLenSq = dot(n, n);
+        n = (nLenSq > 1e-8f) ? (n * rsqrt(nLenSq)) : float3(0, 1, 0);
+
+        float w0 = cornerColW[i0].w;
+        float w1 = cornerColW[i1].w;
+        float3 rgb;
+        if (w0 > 0.01f && w1 > 0.01f)
+        {
+            rgb = lerp(cornerColW[i0].rgb, cornerColW[i1].rgb, alpha);
+        }
+        else if (w0 > 0.01f)
+        {
+            rgb = cornerColW[i0].rgb;
+        }
+        else if (w1 > 0.01f)
+        {
+            rgb = cornerColW[i1].rgb;
+        }
+        else
+        {
+            // Subtle neutral slate fallback when outside RGB coverage
+            float3 tint = lerp(float3(0.24f, 0.27f, 0.31f), float3(0.36f, 0.40f, 0.45f), saturate(n.y * 0.5f + 0.5f));
+            rgb = tint;
+        }
+
+        edgeVerts[e].pos = p;
+        edgeVerts[e].normal = n;
+        edgeVerts[e].colorRgba = PackRgba8(rgb);
+    }
+
+    uint vertexBase = batchIdx * (_MaxTrisPerChunk * 3u) + triStartIdx * 3u;
+    for (uint tIdx = 0u; tIdx < writableTris; tIdx++)
+    {
+        int e0 = _TriTable[triTableBase + (int)(tIdx * 3u + 0u)];
+        int e1 = _TriTable[triTableBase + (int)(tIdx * 3u + 1u)];
+        int e2 = _TriTable[triTableBase + (int)(tIdx * 3u + 2u)];
+
+        McVertex mv0 = edgeVerts[e0];
+        McVertex mv1 = edgeVerts[e1];
+        McVertex mv2 = edgeVerts[e2];
+
+        // Enforce Unity clockwise outward-facing triangles using TSDF outward gradient normal
+        float3 nAvg = mv0.normal + mv1.normal + mv2.normal;
+        float3 faceCross = cross(mv1.pos - mv0.pos, mv2.pos - mv0.pos);
+        if (dot(faceCross, nAvg) < 0.0f)
+        {
+            McVertex tmp = mv1;
+            mv1 = mv2;
+            mv2 = tmp;
+        }
+
+        uint vOut = vertexBase + tIdx * 3u;
+        _BatchVertices[vOut + 0u] = mv0;
+        _BatchVertices[vOut + 1u] = mv1;
+        _BatchVertices[vOut + 2u] = mv2;
+    }
+}

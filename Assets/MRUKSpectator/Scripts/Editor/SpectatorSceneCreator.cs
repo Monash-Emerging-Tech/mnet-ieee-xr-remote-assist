@@ -88,6 +88,7 @@ namespace MRUKSpectator.Editor
             mgrGo.AddComponent<SpectatorMarkerManager>();
             mgrGo.AddComponent<SupervisorController>();
             mgrGo.AddComponent<SpectatorCameraStreamManager>();
+            mgrGo.AddComponent<SpectatorTsdfManager>();
             mgrGo.AddComponent<SpectatorMockQuestSimulator>();
             mgrGo.AddComponent<SpectatorCollaborationHUD>();
 

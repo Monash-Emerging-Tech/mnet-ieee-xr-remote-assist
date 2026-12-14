@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using UnityEngine;
 
@@ -24,7 +25,9 @@ namespace MRUKSpectator.Network
         WhiteboardVisibility = 23,
         SupervisorState = 30,
         CameraRigPose = 31,
-        CameraFrame = 41
+        DepthFrame = 40,
+        CameraFrame = 41,
+        TsdfControl = 42
     }
 
     [Serializable]
@@ -481,11 +484,13 @@ namespace MRUKSpectator.Network
         public float verticalFovDegrees;
         public float aspect;
         public byte[] jpegBytes;
+        public byte hasRgbRoomToUv;
+        public Matrix4x4 rgbRoomToUv;
 
         public static byte[] Serialize(CameraFramePacket packet)
         {
             int jpegLen = packet.jpegBytes != null ? packet.jpegBytes.Length : 0;
-            using (var ms = new MemoryStream(64 + jpegLen))
+            using (var ms = new MemoryStream(128 + jpegLen))
             using (var writer = new BinaryWriter(ms))
             {
                 writer.Write(packet.playerId ?? "Player_1");
@@ -502,6 +507,11 @@ namespace MRUKSpectator.Network
                 if (jpegLen > 0)
                 {
                     writer.Write(packet.jpegBytes, 0, jpegLen);
+                }
+                writer.Write(packet.hasRgbRoomToUv);
+                if (packet.hasRgbRoomToUv != 0)
+                {
+                    DepthFramePacket.WriteMatrix(writer, packet.rgbRoomToUv);
                 }
                 return ms.ToArray();
             }
@@ -528,6 +538,21 @@ namespace MRUKSpectator.Network
                     throw new EndOfStreamException("Truncated CameraFrame JPEG payload");
                 }
 
+                byte hasRgbMat = 0;
+                Matrix4x4 rgbMat = Matrix4x4.identity;
+                if (ms.Position < ms.Length)
+                {
+                    hasRgbMat = reader.ReadByte();
+                    if (hasRgbMat != 0 && ms.Position + 64 <= ms.Length)
+                    {
+                        rgbMat = DepthFramePacket.ReadMatrix(reader);
+                    }
+                    else
+                    {
+                        hasRgbMat = 0;
+                    }
+                }
+
                 return new CameraFramePacket
                 {
                     playerId = playerId,
@@ -535,9 +560,197 @@ namespace MRUKSpectator.Network
                     camLocalRot = camRot,
                     verticalFovDegrees = vFov,
                     aspect = aspect,
-                    jpegBytes = jpegBytes
+                    jpegBytes = jpegBytes,
+                    hasRgbRoomToUv = hasRgbMat,
+                    rgbRoomToUv = rgbMat
                 };
             }
+        }
+    }
+
+    [Serializable]
+    public struct DepthFramePacket
+    {
+        public string playerId;
+        public float timestamp;
+        public ushort width;
+        public ushort height;
+        public Matrix4x4 depthRoomToClip;
+        public Vector4 depthZParams;
+        public Vector3 sensorOriginLocal;
+        public byte hasRgbCalibration;
+        public Matrix4x4 rgbRoomToUv;
+        public byte[] compressedDepthMm;
+
+        public static byte[] CompressDepthMm(ushort[] depthMm)
+        {
+            if (depthMm == null || depthMm.Length == 0) return Array.Empty<byte>();
+            byte[] rawBytes = new byte[depthMm.Length * 2];
+            Buffer.BlockCopy(depthMm, 0, rawBytes, 0, rawBytes.Length);
+            return CompressDepthBytes(rawBytes, rawBytes.Length);
+        }
+
+        public static byte[] CompressDepthBytes(byte[] rawUshortBytes, int byteLen)
+        {
+            if (rawUshortBytes == null || byteLen <= 0) return Array.Empty<byte>();
+            using (var ms = new MemoryStream(byteLen / 2))
+            {
+                using (var deflate = new DeflateStream(ms, System.IO.Compression.CompressionLevel.Fastest, true))
+                {
+                    deflate.Write(rawUshortBytes, 0, byteLen);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static bool TryDecompressDepthMm(byte[] compressed, int expectedCount, ushort[] dst)
+        {
+            if (compressed == null || compressed.Length == 0 || dst == null || dst.Length < expectedCount)
+            {
+                return false;
+            }
+
+            try
+            {
+                int expectedBytes = expectedCount * 2;
+                byte[] scratch = new byte[expectedBytes];
+                using (var ms = new MemoryStream(compressed))
+                using (var deflate = new DeflateStream(ms, CompressionMode.Decompress))
+                {
+                    int total = 0;
+                    while (total < expectedBytes)
+                    {
+                        int read = deflate.Read(scratch, total, expectedBytes - total);
+                        if (read <= 0) break;
+                        total += read;
+                    }
+                    if (total != expectedBytes) return false;
+                }
+
+                Buffer.BlockCopy(scratch, 0, dst, 0, expectedBytes);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static byte[] Serialize(DepthFramePacket packet)
+        {
+            int compLen = packet.compressedDepthMm != null ? packet.compressedDepthMm.Length : 0;
+            using (var ms = new MemoryStream(192 + compLen))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.playerId ?? "Player_1");
+                writer.Write(packet.timestamp);
+                writer.Write(packet.width);
+                writer.Write(packet.height);
+                WriteMatrix(writer, packet.depthRoomToClip);
+                writer.Write(packet.depthZParams.x);
+                writer.Write(packet.depthZParams.y);
+                writer.Write(packet.depthZParams.z);
+                writer.Write(packet.depthZParams.w);
+                writer.Write(packet.sensorOriginLocal.x);
+                writer.Write(packet.sensorOriginLocal.y);
+                writer.Write(packet.sensorOriginLocal.z);
+                writer.Write(packet.hasRgbCalibration);
+                WriteMatrix(writer, packet.rgbRoomToUv);
+                writer.Write(compLen);
+                if (compLen > 0)
+                {
+                    writer.Write(packet.compressedDepthMm, 0, compLen);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static DepthFramePacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                string playerId = reader.ReadString();
+                float timestamp = reader.ReadSingle();
+                ushort width = reader.ReadUInt16();
+                ushort height = reader.ReadUInt16();
+                if (width > 512 || height > 512)
+                {
+                    throw new InvalidDataException($"Invalid DepthFrame dimensions: {width}x{height}");
+                }
+
+                Matrix4x4 depthMat = ReadMatrix(reader);
+                Vector4 zParams = new Vector4(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                Vector3 origin = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                byte hasRgb = reader.ReadByte();
+                Matrix4x4 rgbMat = ReadMatrix(reader);
+                int compLen = reader.ReadInt32();
+                if (compLen < 0 || compLen > 4 * 1024 * 1024)
+                {
+                    throw new InvalidDataException($"Invalid DepthFrame payload size: {compLen}");
+                }
+                byte[] compBytes = compLen > 0 ? reader.ReadBytes(compLen) : Array.Empty<byte>();
+                if (compBytes.Length != compLen)
+                {
+                    throw new EndOfStreamException("Truncated DepthFrame payload");
+                }
+
+                return new DepthFramePacket
+                {
+                    playerId = playerId,
+                    timestamp = timestamp,
+                    width = width,
+                    height = height,
+                    depthRoomToClip = depthMat,
+                    depthZParams = zParams,
+                    sensorOriginLocal = origin,
+                    hasRgbCalibration = hasRgb,
+                    rgbRoomToUv = rgbMat,
+                    compressedDepthMm = compBytes
+                };
+            }
+        }
+
+        internal static void WriteMatrix(BinaryWriter w, Matrix4x4 m)
+        {
+            w.Write(m.m00); w.Write(m.m01); w.Write(m.m02); w.Write(m.m03);
+            w.Write(m.m10); w.Write(m.m11); w.Write(m.m12); w.Write(m.m13);
+            w.Write(m.m20); w.Write(m.m21); w.Write(m.m22); w.Write(m.m23);
+            w.Write(m.m30); w.Write(m.m31); w.Write(m.m32); w.Write(m.m33);
+        }
+
+        internal static Matrix4x4 ReadMatrix(BinaryReader r)
+        {
+            Matrix4x4 m = new Matrix4x4();
+            m.m00 = r.ReadSingle(); m.m01 = r.ReadSingle(); m.m02 = r.ReadSingle(); m.m03 = r.ReadSingle();
+            m.m10 = r.ReadSingle(); m.m11 = r.ReadSingle(); m.m12 = r.ReadSingle(); m.m13 = r.ReadSingle();
+            m.m20 = r.ReadSingle(); m.m21 = r.ReadSingle(); m.m22 = r.ReadSingle(); m.m23 = r.ReadSingle();
+            m.m30 = r.ReadSingle(); m.m31 = r.ReadSingle(); m.m32 = r.ReadSingle(); m.m33 = r.ReadSingle();
+            return m;
+        }
+    }
+
+    [Serializable]
+    public struct TsdfControlPacket
+    {
+        public const byte CmdSetScanning = 0;
+        public const byte CmdClearVolume = 1;
+
+        public byte command;
+        public byte param;
+
+        public static byte[] Serialize(TsdfControlPacket packet)
+        {
+            return new[] { packet.command, packet.param };
+        }
+
+        public static TsdfControlPacket Deserialize(byte[] data)
+        {
+            return new TsdfControlPacket
+            {
+                command = (data != null && data.Length > 0) ? data[0] : CmdSetScanning,
+                param = (data != null && data.Length > 1) ? data[1] : (byte)0
+            };
         }
     }
 

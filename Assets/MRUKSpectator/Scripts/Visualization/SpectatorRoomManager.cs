@@ -84,6 +84,11 @@ namespace MRUKSpectator.Visualization
                 gameObject.AddComponent<MRUKSpectator.RealityCapture.SpectatorCameraStreamManager>();
             }
 
+            if (!TryGetComponent<MRUKSpectator.RealityCapture.SpectatorTsdfManager>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.RealityCapture.SpectatorTsdfManager>();
+            }
+
             if (!TryGetComponent<MRUKSpectator.Simulation.SpectatorMockQuestSimulator>(out _))
             {
                 gameObject.AddComponent<MRUKSpectator.Simulation.SpectatorMockQuestSimulator>();

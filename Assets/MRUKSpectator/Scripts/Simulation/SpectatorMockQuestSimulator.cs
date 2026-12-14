@@ -30,14 +30,17 @@ namespace MRUKSpectator.Simulation
         [SerializeField] private int _tcpPort = PacketFramer.DefaultTcpPort;
         [SerializeField] private float _poseHz = 30f;
         [SerializeField] private float _pipHz = 20f;
+        [SerializeField] private float _depthHz = 8f;
 
         public bool IsSimulating { get; private set; }
+        public bool TsdfScanningEnabled { get; set; } = true;
 
         private TcpClient _client;
         private NetworkStream _stream;
         private Thread _workerThread;
         private volatile bool _shouldStop;
         private readonly object _sendLock = new();
+        private readonly ConcurrentQueue<TsdfControlPacket> _tsdfControls = new();
 
         private string _playerId = "Player_1";
         private string _roomJson = "";
@@ -45,6 +48,9 @@ namespace MRUKSpectator.Simulation
         private float _simTime;
         private float _lastPoseSendTime;
         private float _lastPipSendTime;
+        private float _lastDepthSendTime;
+        private ushort[] _mockDepthMm;
+        private volatile bool _depthCompressInFlight;
 
         private GameObject _clutterRoot;
         private Vector3 _workbenchCenter = new Vector3(0f, 0.78f, 0f);
@@ -103,6 +109,8 @@ namespace MRUKSpectator.Simulation
 
             _roomJson = roomAsset.text;
             _sentRoomJson = false;
+            _lastDepthSendTime = 0f;
+            TsdfScanningEnabled = true;
             _shouldStop = false;
             IsSimulating = true;
 
@@ -149,6 +157,14 @@ namespace MRUKSpectator.Simulation
                 return;
             }
 
+            while (_tsdfControls.TryDequeue(out var ctrl))
+            {
+                if (ctrl.command == TsdfControlPacket.CmdSetScanning)
+                {
+                    TsdfScanningEnabled = ctrl.param != 0;
+                }
+            }
+
             if (!_sentRoomJson && IsTcpConnected())
             {
                 _sentRoomJson = true;
@@ -177,6 +193,12 @@ namespace MRUKSpectator.Simulation
             {
                 _lastPipSendTime = Time.unscaledTime;
                 CaptureAndSendMockPipFrame();
+            }
+
+            if (TsdfScanningEnabled && !_depthCompressInFlight && Time.unscaledTime - _lastDepthSendTime >= 1f / Mathf.Max(0.5f, _depthHz))
+            {
+                _lastDepthSendTime = Time.unscaledTime;
+                CaptureAndSendMockDepthFrame();
             }
         }
 
@@ -208,6 +230,10 @@ namespace MRUKSpectator.Simulation
                                 {
                                     _playerId = assign.playerId;
                                 }
+                                break;
+
+                            case PacketType.TsdfControl:
+                                _tsdfControls.Enqueue(TsdfControlPacket.Deserialize(payload));
                                 break;
                         }
                     }
@@ -345,11 +371,12 @@ namespace MRUKSpectator.Simulation
 
         private void UpdateSimulatedHeadAndHands()
         {
-            float sweepAngle = Mathf.Sin(_simTime * 0.45f) * 0.55f;
-            Vector3 offset = new Vector3(Mathf.Sin(sweepAngle) * 1.05f, 0.78f + Mathf.Sin(_simTime * 0.8f) * 0.04f, -Mathf.Cos(sweepAngle) * 1.05f);
+            float sweepAngle = Mathf.Sin(_simTime * 0.45f) * 0.85f;
+            float radial = 1.02f + Mathf.Cos(_simTime * 0.35f) * 0.12f;
+            Vector3 offset = new Vector3(Mathf.Sin(sweepAngle) * radial, 0.76f + Mathf.Sin(_simTime * 0.7f) * 0.08f, -Mathf.Cos(sweepAngle) * radial);
             _currentHeadWorldPos = _workbenchCenter + offset;
 
-            Vector3 lookTarget = _workbenchCenter + new Vector3(Mathf.Sin(_simTime * 0.6f) * 0.18f, 0.06f, 0f);
+            Vector3 lookTarget = _workbenchCenter + new Vector3(Mathf.Sin(_simTime * 0.6f) * 0.16f, 0.05f, 0f);
             Vector3 lookDir = (lookTarget - _currentHeadWorldPos).normalized;
             _currentHeadWorldRot = Quaternion.LookRotation(lookDir, Vector3.up);
 
@@ -385,19 +412,170 @@ namespace MRUKSpectator.Simulation
 
         private void CaptureAndSendMockPipFrame()
         {
-            byte[] jpeg = RenderMockCameraJpeg(384, 288, 65);
+            byte[] jpeg = RenderMockCameraJpeg(640, 480, 72);
             if (jpeg == null || jpeg.Length == 0) return;
 
             MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
+            Matrix4x4 roomToWorld = room != null ? room.transform.localToWorldMatrix : Matrix4x4.identity;
+            const float aspect = 4f / 3f;
+            float halfTanY = Mathf.Tan(_mockCamera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float halfTanX = halfTanY * aspect;
+            Matrix4x4 uvProj = Matrix4x4.identity;
+            uvProj.m00 = 0.5f / halfTanX;
+            uvProj.m02 = 0.5f;
+            uvProj.m11 = 0.5f / halfTanY;
+            uvProj.m12 = 0.5f;
+            Matrix4x4 rgbRoomToUv = uvProj * (Matrix4x4.TRS(_currentHeadWorldPos, _currentHeadWorldRot, Vector3.one).inverse * roomToWorld);
+
             SendPacket(PacketType.CameraFrame, CameraFramePacket.Serialize(new CameraFramePacket
             {
                 playerId = _playerId,
                 camLocalPos = SupervisorRoomSpace.WorldToLocalPoint(room, _currentHeadWorldPos),
                 camLocalRot = SupervisorRoomSpace.WorldToLocalRotation(room, _currentHeadWorldRot),
                 verticalFovDegrees = _mockCamera.fieldOfView,
-                aspect = _mockCamera.aspect,
-                jpegBytes = jpeg
+                aspect = aspect,
+                jpegBytes = jpeg,
+                hasRgbRoomToUv = 1,
+                rgbRoomToUv = rgbRoomToUv
             }));
+        }
+
+        private void CaptureAndSendMockDepthFrame()
+        {
+            const int depthW = 128;
+            const int depthH = 128;
+            const int pixelCount = depthW * depthH;
+
+            EnsureMockCamera();
+            MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
+            Matrix4x4 roomToWorld = room != null ? room.transform.localToWorldMatrix : Matrix4x4.identity;
+
+            float vFov = _mockCamera.fieldOfView;
+            const float aspect = 4f / 3f;
+            float halfTanY = Mathf.Tan(vFov * 0.5f * Mathf.Deg2Rad);
+            float halfTanX = halfTanY * aspect;
+
+            if (_mockDepthMm == null || _mockDepthMm.Length != pixelCount)
+            {
+                _mockDepthMm = new ushort[pixelCount];
+            }
+
+            Vector3 headPos = _currentHeadWorldPos;
+            Quaternion headRot = _currentHeadWorldRot;
+            Vector3 camForward = headRot * Vector3.forward;
+
+            var hiddenObjects = new List<GameObject>();
+            bool tsdfWasHidden = false;
+            try
+            {
+                if (_clutterRoot != null) _clutterRoot.SetActive(true);
+                HideSceneOverlayVisuals(hiddenObjects);
+                if (SpectatorTsdfManager.Instance != null)
+                {
+                    SpectatorTsdfManager.Instance.SetTemporarilyHidden(true);
+                    tsdfWasHidden = true;
+                }
+                Physics.SyncTransforms();
+
+                for (int py = 0; py < depthH; py++)
+                {
+                    float v = (py + 0.5f) / depthH;
+                    float y = (v * 2f - 1f) * halfTanY;
+                    int rowOffset = py * depthW;
+
+                    for (int px = 0; px < depthW; px++)
+                    {
+                        float u = (px + 0.5f) / depthW;
+                        float x = (u * 2f - 1f) * halfTanX;
+                        Vector3 worldDir = (headRot * new Vector3(x, y, 1f)).normalized;
+
+                        ushort mm = 0;
+                        if (Physics.Raycast(new Ray(headPos, worldDir), out RaycastHit hit, 6.5f, ~0, QueryTriggerInteraction.Ignore))
+                        {
+                            if (hit.collider.GetComponentInParent<NetworkMarker>() == null &&
+                                hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.SpectatorWhiteboard>() == null)
+                            {
+                                float eyeZ = Vector3.Dot(hit.point - headPos, camForward);
+                                if (eyeZ >= 0.15f && eyeZ <= 2.4f)
+                                {
+                                    mm = (ushort)Mathf.Clamp(Mathf.RoundToInt(eyeZ * 1000f), 1, 65000);
+                                }
+                            }
+                        }
+
+                        _mockDepthMm[rowOffset + px] = mm;
+                    }
+                }
+            }
+            finally
+            {
+                if (_clutterRoot != null) _clutterRoot.SetActive(false);
+                RestoreSceneOverlayVisuals(hiddenObjects);
+                if (tsdfWasHidden && SpectatorTsdfManager.Instance != null)
+                {
+                    SpectatorTsdfManager.Instance.SetTemporarilyHidden(false);
+                }
+                Physics.SyncTransforms();
+            }
+
+            const float nearZ = 0.1f;
+            const float farZ = 10.0f;
+            Matrix4x4 proj = new Matrix4x4
+            {
+                m00 = 1f / halfTanX,
+                m11 = 1f / halfTanY,
+                m22 = -(farZ + nearZ) / (farZ - nearZ),
+                m23 = -(2f * farZ * nearZ) / (farZ - nearZ),
+                m32 = -1f
+            };
+            Matrix4x4 view = Matrix4x4.TRS(headPos, headRot, new Vector3(1f, 1f, -1f)).inverse;
+            Matrix4x4 depthRoomToClip = proj * view * roomToWorld;
+            Vector4 depthZParams = new Vector4(
+                -(2f * farZ * nearZ) / (farZ - nearZ),
+                -(farZ + nearZ) / (farZ - nearZ),
+                0f, 0f);
+
+            Matrix4x4 uvProj = Matrix4x4.identity;
+            uvProj.m00 = 0.5f / halfTanX;
+            uvProj.m02 = 0.5f;
+            uvProj.m11 = 0.5f / halfTanY;
+            uvProj.m12 = 0.5f;
+            Matrix4x4 rgbRoomToUv = uvProj * (Matrix4x4.TRS(headPos, headRot, Vector3.one).inverse * roomToWorld);
+
+            Vector3 sensorOriginLocal = SupervisorRoomSpace.WorldToLocalPoint(room, headPos);
+            ushort[] depthCopy = (ushort[])_mockDepthMm.Clone();
+            string playerId = _playerId;
+            float ts = Time.unscaledTime;
+
+            _depthCompressInFlight = true;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    byte[] compressed = DepthFramePacket.CompressDepthMm(depthCopy);
+                    if (compressed != null && compressed.Length > 0 && IsTcpConnected())
+                    {
+                        SendPacket(PacketType.DepthFrame, DepthFramePacket.Serialize(new DepthFramePacket
+                        {
+                            playerId = playerId,
+                            timestamp = ts,
+                            width = depthW,
+                            height = depthH,
+                            depthRoomToClip = depthRoomToClip,
+                            depthZParams = depthZParams,
+                            sensorOriginLocal = sensorOriginLocal,
+                            hasRgbCalibration = 1,
+                            rgbRoomToUv = rgbRoomToUv,
+                            compressedDepthMm = compressed
+                        }));
+                    }
+                }
+                catch { }
+                finally
+                {
+                    _depthCompressInFlight = false;
+                }
+            });
         }
 
         private byte[] RenderMockCameraJpeg(int width, int height, int quality)
@@ -421,10 +599,16 @@ namespace MRUKSpectator.Simulation
             }
 
             var hiddenObjects = new List<GameObject>();
+            bool tsdfWasHidden = false;
             try
             {
                 if (_clutterRoot != null) _clutterRoot.SetActive(true);
                 HideSceneOverlayVisuals(hiddenObjects);
+                if (SpectatorTsdfManager.Instance != null)
+                {
+                    SpectatorTsdfManager.Instance.SetTemporarilyHidden(true);
+                    tsdfWasHidden = true;
+                }
 
                 _mockCamera.transform.SetPositionAndRotation(_currentHeadWorldPos, _currentHeadWorldRot);
                 _mockCamera.aspect = width / (float)height;
@@ -444,6 +628,10 @@ namespace MRUKSpectator.Simulation
             {
                 if (_clutterRoot != null) _clutterRoot.SetActive(false);
                 RestoreSceneOverlayVisuals(hiddenObjects);
+                if (tsdfWasHidden && SpectatorTsdfManager.Instance != null)
+                {
+                    SpectatorTsdfManager.Instance.SetTemporarilyHidden(false);
+                }
             }
         }
 

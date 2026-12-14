@@ -1,0 +1,50 @@
+#pragma kernel DownsampleDepth
+
+Texture2DArray<float> _EnvironmentDepthTexture;
+uint _SrcWidth;
+uint _SrcHeight;
+uint _OutWidth;
+uint _OutHeight;
+float4 _DepthZParams;
+float _MaxDepthMeters;
+RWStructuredBuffer<uint> _PackedDepthMm;
+
+uint EncodeDepthMm(uint px, uint py)
+{
+    uint tx = min((uint)(((px + 0.5f) / (float)_OutWidth) * (float)_SrcWidth), _SrcWidth - 1u);
+    uint ty = min((uint)(((py + 0.5f) / (float)_OutHeight) * (float)_SrcHeight), _SrcHeight - 1u);
+
+    float rawDepth = _EnvironmentDepthTexture.Load(int4((int)tx, (int)ty, 0, 0));
+    if (rawDepth <= 0.0001f || rawDepth >= 0.9999f)
+    {
+        return 0u;
+    }
+
+    float ndcDepth = rawDepth * 2.0f - 1.0f;
+    float denom = ndcDepth + _DepthZParams.y;
+    if (abs(denom) < 1e-6f)
+    {
+        return 0u;
+    }
+
+    float linearDepth = _DepthZParams.x / denom;
+    if (!isfinite(linearDepth) || linearDepth < 0.15f || linearDepth > _MaxDepthMeters)
+    {
+        return 0u;
+    }
+
+    return clamp((uint)round(linearDepth * 1000.0f), 1u, 65000u);
+}
+
+[numthreads(8, 8, 1)]
+void DownsampleDepth(uint3 id : SV_DispatchThreadID)
+{
+    uint halfW = _OutWidth >> 1u;
+    if (id.x >= halfW || id.y >= _OutHeight) return;
+
+    uint px0 = id.x << 1u;
+    uint mm0 = EncodeDepthMm(px0, id.y);
+    uint mm1 = EncodeDepthMm(px0 + 1u, id.y);
+
+    _PackedDepthMm[id.y * halfW + id.x] = (mm0 & 0xFFFFu) | ((mm1 & 0xFFFFu) << 16u);
+}

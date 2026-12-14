@@ -50,6 +50,7 @@ namespace MRUKSpectator.Network
         public event Action<WhiteboardPosePacket> OnWhiteboardPoseReceived;
         public event Action<bool> OnWhiteboardVisibilityReceived;
         public event Action<SupervisorStatePacket> OnSupervisorStateReceived;
+        public event Action<TsdfControlPacket> OnTsdfControlReceived;
 
         private string _resolvedPcIp = "";
         private TcpClient _tcpClient;
@@ -83,6 +84,7 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<WhiteboardPosePacket> _whiteboardPoseQueue = new();
         private readonly ConcurrentQueue<bool> _whiteboardVisibilityQueue = new();
         private readonly ConcurrentQueue<SupervisorStatePacket> _supervisorStateQueue = new();
+        private readonly ConcurrentQueue<TsdfControlPacket> _tsdfControlQueue = new();
 
         private void Awake()
         {
@@ -363,6 +365,11 @@ namespace MRUKSpectator.Network
             if (hasSupervisorState)
             {
                 OnSupervisorStateReceived?.Invoke(latestSupervisorState);
+            }
+
+            while (_tsdfControlQueue.TryDequeue(out var tsdfCtrl))
+            {
+                OnTsdfControlReceived?.Invoke(tsdfCtrl);
             }
 
             // Stream continuous 60Hz pose to PC
@@ -802,6 +809,10 @@ namespace MRUKSpectator.Network
                             case PacketType.SupervisorState:
                                 _supervisorStateQueue.Enqueue(SupervisorStatePacket.Deserialize(payload));
                                 break;
+
+                            case PacketType.TsdfControl:
+                                _tsdfControlQueue.Enqueue(TsdfControlPacket.Deserialize(payload));
+                                break;
                         }
                     }
                     else
@@ -850,6 +861,11 @@ namespace MRUKSpectator.Network
         public void SendHandPose(HandPosePacket packet)
         {
             SendPacket(PacketType.HandPoseData, HandPosePacket.Serialize(packet));
+        }
+
+        public void SendDepthFrame(DepthFramePacket packet)
+        {
+            SendPacket(PacketType.DepthFrame, DepthFramePacket.Serialize(packet));
         }
 
         public void SendCameraFrame(CameraFramePacket packet)
