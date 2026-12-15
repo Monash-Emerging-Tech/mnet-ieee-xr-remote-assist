@@ -33,6 +33,10 @@ namespace MRUKSpectator.Network
         public event Action<HandPosePacket> OnHandPoseReceived;
         public event Action<CameraFramePacket> OnCameraFrameReceived;
         public event Action<CameraRigPosePacket> OnCameraRigPoseReceived;
+        public event Action<ArrowAnnotationPacket> OnArrowSpawnReceived;
+        public event Action<StrokeAnnotationPacket> OnStrokeSpawnReceived;
+        public event Action OnAnnotationsClearReceived;
+        public event Action OnAnnotationUndoReceived;
 
         public bool IsRunning { get; private set; }
         public int ConnectedClientCount => _clientThreads.Count;
@@ -68,6 +72,10 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<HandPosePacket> _handPoseQueue = new();
         private readonly ConcurrentQueue<CameraFramePacket> _cameraFrameQueue = new();
         private readonly ConcurrentQueue<CameraRigPosePacket> _cameraRigPoseQueue = new();
+        private readonly ConcurrentQueue<ArrowAnnotationPacket> _spawnArrowQueue = new();
+        private readonly ConcurrentQueue<StrokeAnnotationPacket> _spawnStrokeQueue = new();
+        private readonly ConcurrentQueue<bool> _clearAnnotationsQueue = new();
+        private readonly ConcurrentQueue<bool> _undoAnnotationQueue = new();
         private readonly Dictionary<string, CameraFramePacket> _latestCameraFrames = new();
 
         private static readonly Color32[] PlayerColorPalette = new Color32[]
@@ -214,6 +222,26 @@ namespace MRUKSpectator.Network
             while (_handPoseQueue.TryDequeue(out var handPose))
             {
                 OnHandPoseReceived?.Invoke(handPose);
+            }
+
+            while (_spawnArrowQueue.TryDequeue(out var arrow))
+            {
+                OnArrowSpawnReceived?.Invoke(arrow);
+            }
+
+            while (_spawnStrokeQueue.TryDequeue(out var stroke))
+            {
+                OnStrokeSpawnReceived?.Invoke(stroke);
+            }
+
+            while (_clearAnnotationsQueue.TryDequeue(out _))
+            {
+                OnAnnotationsClearReceived?.Invoke();
+            }
+
+            while (_undoAnnotationQueue.TryDequeue(out _))
+            {
+                OnAnnotationUndoReceived?.Invoke();
             }
 
             bool hasRigPose = false;
@@ -426,6 +454,28 @@ namespace MRUKSpectator.Network
                                     _cameraRigPoseQueue.Enqueue(rigPose);
                                     break;
 
+                                case PacketType.SpawnArrow:
+                                    ArrowAnnotationPacket arrow = ArrowAnnotationPacket.Deserialize(payload);
+                                    _spawnArrowQueue.Enqueue(arrow);
+                                    BroadcastPacketExcept(endpoint, PacketType.SpawnArrow, payload);
+                                    break;
+
+                                case PacketType.SpawnStroke:
+                                    StrokeAnnotationPacket stroke = StrokeAnnotationPacket.Deserialize(payload);
+                                    _spawnStrokeQueue.Enqueue(stroke);
+                                    BroadcastPacketExcept(endpoint, PacketType.SpawnStroke, payload);
+                                    break;
+
+                                case PacketType.ClearAnnotations:
+                                    _clearAnnotationsQueue.Enqueue(true);
+                                    BroadcastPacketExcept(endpoint, PacketType.ClearAnnotations, payload);
+                                    break;
+
+                                case PacketType.UndoAnnotation:
+                                    _undoAnnotationQueue.Enqueue(true);
+                                    BroadcastPacketExcept(endpoint, PacketType.UndoAnnotation, payload);
+                                    break;
+
                                 case PacketType.WhiteboardDrawLine:
                                     WhiteboardLinePacket wbLine = WhiteboardLinePacket.Deserialize(payload);
                                     _whiteboardLineQueue.Enqueue(wbLine);
@@ -558,6 +608,55 @@ namespace MRUKSpectator.Network
         public void SendSupervisorState(SupervisorStatePacket state)
         {
             BroadcastPacket(PacketType.SupervisorState, SupervisorStatePacket.Serialize(state));
+        }
+
+        public void SendArrowSpawn(ArrowAnnotationPacket packet)
+        {
+            BroadcastPacket(PacketType.SpawnArrow, ArrowAnnotationPacket.Serialize(packet));
+        }
+
+        public void SendStrokeSpawn(StrokeAnnotationPacket packet)
+        {
+            BroadcastPacket(PacketType.SpawnStroke, StrokeAnnotationPacket.Serialize(packet));
+        }
+
+        public void SendAnnotationsClear()
+        {
+            BroadcastPacket(PacketType.ClearAnnotations, Array.Empty<byte>());
+        }
+
+        public void SendAnnotationUndo()
+        {
+            BroadcastPacket(PacketType.UndoAnnotation, Array.Empty<byte>());
+        }
+
+        public List<string> GetConnectedClientIps()
+        {
+            var ips = new List<string>();
+            foreach (var endpoint in _clients.Keys)
+            {
+                if (endpoint.StartsWith("127.0.0.1:", StringComparison.Ordinal) ||
+                    endpoint.StartsWith("[::1]:", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string ip = endpoint;
+                if (ip.StartsWith("[", StringComparison.Ordinal))
+                {
+                    int close = ip.IndexOf(']');
+                    if (close > 1) ip = ip.Substring(1, close - 1);
+                }
+                else
+                {
+                    int colon = ip.LastIndexOf(':');
+                    if (colon > 0) ip = ip.Substring(0, colon);
+                }
+                if (!string.IsNullOrEmpty(ip) && !ips.Contains(ip))
+                {
+                    ips.Add(ip);
+                }
+            }
+            return ips;
         }
 
         public bool HasExternalClientConnected()

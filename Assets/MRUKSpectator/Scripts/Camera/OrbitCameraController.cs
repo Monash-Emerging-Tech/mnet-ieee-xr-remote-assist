@@ -99,6 +99,7 @@ namespace MRUKSpectator.CameraController
                 SpectatorServer.Instance.OnCameraRigPoseReceived -= HandleMrRigPoseReceived;
             }
             RestoreHiddenAvatar();
+            SpectatorRoomManager.Instance?.SetRoomVisualsHiddenForAr(false);
         }
 
         private void OnDisable()
@@ -108,12 +109,14 @@ namespace MRUKSpectator.CameraController
             _isPanningWithMiddleClick = false;
             IsCameraDragging = false;
             RestoreHiddenAvatar();
+            SpectatorRoomManager.Instance?.SetRoomVisualsHiddenForAr(false);
         }
 
         public void SetViewMode(PcViewMode mode)
         {
             if (_viewMode == mode) return;
             _viewMode = mode;
+            SpectatorRoomManager.Instance?.SetRoomVisualsHiddenForAr(mode == PcViewMode.FirstPersonCameraFeed);
             if (mode != PcViewMode.FreeRig)
             {
                 _lastFirstPersonSubMode = mode;
@@ -201,7 +204,8 @@ namespace MRUKSpectator.CameraController
             MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
             PlayerAvatarMarker primary = SpectatorRoomManager.Instance != null ? SpectatorRoomManager.Instance.GetPrimaryPlayer() : null;
 
-            bool shouldHideAvatar = _viewMode == PcViewMode.FirstPerson3D;
+            bool shouldHideAvatar = _viewMode != PcViewMode.FreeRig;
+            SpectatorRoomManager.Instance?.SetRoomVisualsHiddenForAr(_viewMode == PcViewMode.FirstPersonCameraFeed);
             if (shouldHideAvatar && primary != null)
             {
                 if (_hiddenFpvAvatar != primary)
@@ -329,6 +333,7 @@ namespace MRUKSpectator.CameraController
 
             bool whiteboardGrabbed = WhiteboardDraggable.AnyWhiteboardGrabbed;
             bool markerPlacementMode = SpectatorMarkerManager.Instance != null && SpectatorMarkerManager.Instance.IsPlacementModeActive;
+            bool annotationToolActive = SpectatorAnnotationManager.Instance != null && SpectatorAnnotationManager.Instance.IsToolActive;
 
             if (isFocusPressed && !whiteboardGrabbed && SpectatorRoomManager.Instance != null && SpectatorRoomManager.Instance.HasRoomLoaded)
             {
@@ -337,7 +342,7 @@ namespace MRUKSpectator.CameraController
 
             if (isLeftPressed)
             {
-                if (!_isOrbitingWithLeftClick && !isOverUI && !whiteboardGrabbed && !isShiftPressed && !isAltPressed && !markerPlacementMode && !IsPointerOverWhiteboard(mouseScreenPos))
+                if (!_isOrbitingWithLeftClick && !isOverUI && !whiteboardGrabbed && !isShiftPressed && !isAltPressed && !markerPlacementMode && !annotationToolActive && !IsPointerOverWhiteboard(mouseScreenPos))
                 {
                     _isOrbitingWithLeftClick = true;
                 }
@@ -416,7 +421,11 @@ namespace MRUKSpectator.CameraController
                 _followPlayer = false;
             }
 
-            if (!isOverUI && !whiteboardGrabbed && Mathf.Abs(scroll) > 0.0001f)
+            bool markerScrollCaptured = SpectatorMarkerManager.Instance != null &&
+                                        (SpectatorMarkerManager.Instance.IsPlacementModeActive ||
+                                         isShiftPressed ||
+                                         SpectatorMarkerManager.Instance.IsHoveringMarker);
+            if (!isOverUI && !whiteboardGrabbed && !markerScrollCaptured && Mathf.Abs(scroll) > 0.0001f)
             {
                 float zoomStep = scroll * _zoomSensitivity * Mathf.Clamp(_distance * 0.35f, 0.4f, 2.5f);
                 _distance = Mathf.Clamp(_distance - zoomStep, _minDistance, _maxDistance);

@@ -29,6 +29,7 @@ namespace MRUKSpectator.Markers
         [Header("Interaction State")]
         [SerializeField] private bool _placementModeActive = false;
         [SerializeField] private bool _measureModeActive = true;
+        [SerializeField] private float _defaultMarkerScale = 1.0f;
 
         private readonly Dictionary<string, NetworkMarker> _markers = new();
         private readonly List<string> _markerOrder = new();
@@ -71,6 +72,12 @@ namespace MRUKSpectator.Markers
         }
 
         public Color ActiveColor { get; set; }
+        public float MarkerScale
+        {
+            get => _defaultMarkerScale;
+            set => _defaultMarkerScale = Mathf.Clamp(value, NetworkMarker.MinScale, NetworkMarker.MaxScale);
+        }
+        public bool IsHoveringMarker { get; private set; }
         public int MarkerCount => _markers.Count;
         public IReadOnlyCollection<NetworkMarker> Markers => _markers.Values;
 
@@ -155,6 +162,7 @@ namespace MRUKSpectator.Markers
 
         private void HandlePCInput()
         {
+            IsHoveringMarker = false;
             Camera cam = Camera.main;
             if (cam == null) return;
 
@@ -178,6 +186,7 @@ namespace MRUKSpectator.Markers
             bool rightClickDown = false;
             bool rightClickUp = false;
             bool toggleMeasure = false;
+            float scrollY = 0f;
             Vector2 mouseScreenPos = Vector2.zero;
             bool hasPointerPos = false;
 
@@ -189,6 +198,7 @@ namespace MRUKSpectator.Markers
                 leftClickDown = mouse.leftButton.wasPressedThisFrame;
                 rightClickDown = mouse.rightButton.wasPressedThisFrame;
                 rightClickUp = mouse.rightButton.wasReleasedThisFrame;
+                scrollY = mouse.scroll.ReadValue().y;
                 mouseScreenPos = mouse.position.ReadValue();
                 hasPointerPos = true;
             }
@@ -227,6 +237,10 @@ namespace MRUKSpectator.Markers
                 {
                     toggleMeasure = Input.GetKeyDown(KeyCode.M);
                 }
+                if (Mathf.Abs(scrollY) <= 0.0001f)
+                {
+                    scrollY = Input.GetAxis("Mouse ScrollWheel");
+                }
             }
             catch (InvalidOperationException)
             {
@@ -244,19 +258,36 @@ namespace MRUKSpectator.Markers
             // Do not interact with markers if whiteboard is being grabbed
             if (MRUKSpectator.Whiteboard.WhiteboardDraggable.AnyWhiteboardGrabbed) return;
 
-            // Left Click: Place Marker (if Placement Mode is on, or Shift is held)
-            if ((_placementModeActive || placeModifier) && leftClickDown)
+            Ray ray = cam.ScreenPointToRay(mouseScreenPos);
+            bool hasHit = Physics.Raycast(ray, out RaycastHit hit, 100f, _raycastLayers);
+            NetworkMarker hoveredMarker = hasHit ? hit.collider.GetComponentInParent<NetworkMarker>() : null;
+            IsHoveringMarker = hoveredMarker != null;
+
+            // Scroll wheel resizes hovered marker or adjusts placement size when marker mode / Shift is active
+            if (Mathf.Abs(scrollY) > 0.001f && (hoveredMarker != null || _placementModeActive || placeModifier))
             {
-                Ray ray = cam.ScreenPointToRay(mouseScreenPos);
-                if (Physics.Raycast(ray, out RaycastHit hit, 100f, _raycastLayers))
+                float delta = Mathf.Sign(scrollY) * 0.15f;
+                if (hoveredMarker != null)
                 {
-                    // Check if clicked an existing marker or whiteboard to avoid accidental placement
-                    if (hit.collider.GetComponentInParent<NetworkMarker>() == null &&
-                        hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.SpectatorWhiteboard>() == null &&
-                        hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.WhiteboardDraggable>() == null)
-                    {
-                        SpawnMarkerAtWorldHit(hit);
-                    }
+                    hoveredMarker.SetScale(hoveredMarker.MarkerScale + delta);
+                    MarkerScale = hoveredMarker.MarkerScale;
+                    BroadcastMarkerPacket(hoveredMarker.ToPacket());
+                }
+                else
+                {
+                    MarkerScale = _defaultMarkerScale + delta;
+                }
+            }
+
+            // Left Click: Place Marker (if Placement Mode is on, or Shift is held)
+            if ((_placementModeActive || placeModifier) && leftClickDown && hasHit)
+            {
+                // Check if clicked an existing marker or whiteboard to avoid accidental placement
+                if (hoveredMarker == null &&
+                    hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.SpectatorWhiteboard>() == null &&
+                    hit.collider.GetComponentInParent<MRUKSpectator.Whiteboard.WhiteboardDraggable>() == null)
+                {
+                    SpawnMarkerAtWorldHit(hit);
                 }
             }
 
@@ -269,17 +300,9 @@ namespace MRUKSpectator.Markers
             if (rightClickUp && _rightClickTracked)
             {
                 _rightClickTracked = false;
-                if ((mouseScreenPos - _rightClickDownPos).sqrMagnitude < 36f)
+                if ((mouseScreenPos - _rightClickDownPos).sqrMagnitude < 36f && hoveredMarker != null)
                 {
-                    Ray ray = cam.ScreenPointToRay(mouseScreenPos);
-                    if (Physics.Raycast(ray, out RaycastHit hit, 100f, _raycastLayers))
-                    {
-                        NetworkMarker marker = hit.collider.GetComponentInParent<NetworkMarker>();
-                        if (marker != null)
-                        {
-                            DeleteMarker(marker.MarkerId, broadcast: true);
-                        }
-                    }
+                    DeleteMarker(hoveredMarker.MarkerId, broadcast: true);
                 }
             }
         }
@@ -387,7 +410,7 @@ namespace MRUKSpectator.Markers
             }
 
             string id = Guid.NewGuid().ToString("N").Substring(0, 8);
-            string label = string.IsNullOrEmpty(customLabel) ? $"{_labelPrefix} {_markerIndexCounter++}" : customLabel;
+            string label = string.IsNullOrEmpty(customLabel) ? $"{_markerIndexCounter++}" : customLabel;
 
             MarkerPacket packet = new MarkerPacket
             {
@@ -396,13 +419,19 @@ namespace MRUKSpectator.Markers
                 localRotation = localRot,
                 color = ActiveColor,
                 label = label,
-                scale = 1.0f
+                scale = MarkerScale
             };
 
             // Spawn locally
             NetworkMarker spawned = SpawnMarkerFromPacket(packet);
 
-            // Broadcast across LAN (PC -> Quests or Quest -> PC & other Quests)
+            BroadcastMarkerPacket(packet);
+
+            return spawned;
+        }
+
+        private void BroadcastMarkerPacket(MarkerPacket packet)
+        {
             if (SpectatorServer.Instance != null && SpectatorServer.Instance.IsRunning)
             {
                 byte[] payload = MarkerPacket.Serialize(packet);
@@ -412,8 +441,6 @@ namespace MRUKSpectator.Markers
             {
                 QuestSender.Instance.SendMarkerSpawn(packet);
             }
-
-            return spawned;
         }
 
         public NetworkMarker SpawnMarkerFromPacket(MarkerPacket packet)

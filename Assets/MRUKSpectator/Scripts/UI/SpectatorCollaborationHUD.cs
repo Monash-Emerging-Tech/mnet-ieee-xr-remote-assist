@@ -1,12 +1,15 @@
 using System;
+using System.Collections.Generic;
 using MRUKSpectator.CameraController;
 using MRUKSpectator.Markers;
+using MRUKSpectator.Network;
 using MRUKSpectator.RealityCapture;
 using MRUKSpectator.Simulation;
 using MRUKSpectator.Supervisor;
 using MRUKSpectator.Whiteboard;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.Rendering;
 using UnityEngine.UI;
 #if ENABLE_INPUT_SYSTEM
 using UnityEngine.InputSystem;
@@ -43,10 +46,29 @@ namespace MRUKSpectator.UI
         private GameObject _fpvSourceRow;
         private Image _fpvFeedBtnImage;
         private Image _fpv3DBtnImage;
-        private GameObject _fullScreenPovBackdrop;
-        private RawImage _fullScreenPovImage;
-        private AspectRatioFitter _fullScreenPovFitter;
+        private Text _arrowBtnText;
+        private Image _arrowBtnImage;
+        private Text _lineBtnText;
+        private Image _lineBtnImage;
+        private Text _micBtnText;
+        private Image _micBtnImage;
+        private GameObject _fpvArQuad;
+        private MeshRenderer _fpvArQuadRenderer;
+        private Material _fpvArQuadMat;
+        private GameObject _fullScreenPovHintOverlay;
         private Text _fullScreenPovHint;
+
+        private readonly List<PipMarkerDot> _pipDots = new();
+        private bool _lastPlacementMode;
+        private AnnotationToolMode _lastAnnotationTool = AnnotationToolMode.None;
+
+        private class PipMarkerDot
+        {
+            public GameObject Root;
+            public RectTransform Rt;
+            public Image Dot;
+            public Text Label;
+        }
 
         private SpectatorTheme _theme;
         private Color _btnNormal = new Color(0.15f, 0.19f, 0.26f, 0.95f);
@@ -77,7 +99,9 @@ namespace MRUKSpectator.UI
         {
             if (Instance == this) Instance = null;
             if (_dockPanel != null) Destroy(_dockPanel);
-            if (_fullScreenPovBackdrop != null) Destroy(_fullScreenPovBackdrop);
+            if (_fullScreenPovHintOverlay != null) Destroy(_fullScreenPovHintOverlay);
+            if (_fpvArQuad != null) Destroy(_fpvArQuad);
+            if (_fpvArQuadMat != null) Destroy(_fpvArQuadMat);
         }
 
         private void Update()
@@ -98,6 +122,7 @@ namespace MRUKSpectator.UI
         {
             bool whiteboardTogglePressed = false;
             bool viewTogglePressed = false;
+            bool pttHeld = false;
 
 #if ENABLE_INPUT_SYSTEM
             var kb = Keyboard.current;
@@ -105,6 +130,7 @@ namespace MRUKSpectator.UI
             {
                 whiteboardTogglePressed = kb.bKey.wasPressedThisFrame;
                 viewTogglePressed = kb.tabKey.wasPressedThisFrame;
+                pttHeld = kb.tKey.isPressed;
             }
 #endif
 #if ENABLE_LEGACY_INPUT_MANAGER
@@ -112,6 +138,7 @@ namespace MRUKSpectator.UI
             {
                 if (!whiteboardTogglePressed) whiteboardTogglePressed = Input.GetKeyDown(KeyCode.B);
                 if (!viewTogglePressed) viewTogglePressed = Input.GetKeyDown(KeyCode.Tab);
+                if (!pttHeld) pttHeld = Input.GetKey(KeyCode.T);
             }
             catch (InvalidOperationException) { }
 #endif
@@ -123,6 +150,10 @@ namespace MRUKSpectator.UI
             if (viewTogglePressed)
             {
                 OrbitCameraController.Instance?.ToggleFreeRigAndFirstPerson();
+            }
+            if (SpectatorVoiceChat.Instance != null)
+            {
+                SpectatorVoiceChat.Instance.SetPushToTalk(pttHeld);
             }
         }
 
@@ -173,38 +204,28 @@ namespace MRUKSpectator.UI
                 _btnActive = _theme.buttonActiveState;
             }
 
-            // Full-screen First-Person Camera Feed backdrop (behind HUD panels)
-            _fullScreenPovBackdrop = new GameObject("FirstPersonCameraBackdrop");
-            _fullScreenPovBackdrop.transform.SetParent(canvasGo.transform, false);
-            _fullScreenPovBackdrop.transform.SetAsFirstSibling();
-            RectTransform bgRt = _fullScreenPovBackdrop.AddComponent<RectTransform>();
+            // Overlay hint shown in First-Person Camera Feed mode while waiting for Quest camera frames
+            _fullScreenPovHintOverlay = new GameObject("FirstPersonWaitingOverlay");
+            _fullScreenPovHintOverlay.transform.SetParent(canvasGo.transform, false);
+            _fullScreenPovHintOverlay.transform.SetAsFirstSibling();
+            RectTransform bgRt = _fullScreenPovHintOverlay.AddComponent<RectTransform>();
             bgRt.anchorMin = Vector2.zero;
             bgRt.anchorMax = Vector2.one;
             bgRt.sizeDelta = Vector2.zero;
-            Image bgImg = _fullScreenPovBackdrop.AddComponent<Image>();
-            bgImg.color = new Color(0.03f, 0.04f, 0.06f, 1f);
+            Image bgImg = _fullScreenPovHintOverlay.AddComponent<Image>();
+            bgImg.color = new Color(0.03f, 0.04f, 0.06f, 0.85f);
+            bgImg.raycastTarget = false;
 
-            GameObject povImgGo = new GameObject("FirstPersonFeedImage");
-            povImgGo.transform.SetParent(_fullScreenPovBackdrop.transform, false);
-            RectTransform povRt = povImgGo.AddComponent<RectTransform>();
-            povRt.anchorMin = Vector2.zero;
-            povRt.anchorMax = Vector2.one;
-            povRt.sizeDelta = Vector2.zero;
-            _fullScreenPovImage = povImgGo.AddComponent<RawImage>();
-            _fullScreenPovImage.color = Color.white;
-            _fullScreenPovFitter = povImgGo.AddComponent<AspectRatioFitter>();
-            _fullScreenPovFitter.aspectMode = AspectRatioFitter.AspectMode.FitInParent;
-            _fullScreenPovFitter.aspectRatio = 4f / 3f;
-            povImgGo.AddComponent<PipClickHandler>().Initialize(_fullScreenPovImage);
-
-            _fullScreenPovHint = CreateText(_fullScreenPovBackdrop.transform, "FpvWaitingText",
+            _fullScreenPovHint = CreateText(_fullScreenPovHintOverlay.transform, "FpvWaitingText",
                 "Waiting for Quest Camera Feed...\n(Press [F2] to Simulate or switch to POV: 3D Scene)", 16, FontStyle.Bold, textSecondary, 0);
             RectTransform fpvHintRt = _fullScreenPovHint.GetComponent<RectTransform>();
             fpvHintRt.anchorMin = Vector2.zero;
             fpvHintRt.anchorMax = Vector2.one;
             fpvHintRt.sizeDelta = Vector2.zero;
             _fullScreenPovHint.alignment = TextAnchor.MiddleCenter;
-            _fullScreenPovBackdrop.SetActive(false);
+            _fullScreenPovHintOverlay.SetActive(false);
+
+            EnsureFpvArQuad();
 
             _dockPanel = new GameObject("CrossRealityInspectorDock");
             _dockPanel.transform.SetParent(canvasGo.transform, false);
@@ -300,26 +321,70 @@ namespace MRUKSpectator.UI
             });
 
             // Row 2: Marker Mode + Clear Markers
-            GameObject row2 = CreateRow(_dockPanel.transform, "DockRow2", 6, 32);
+            GameObject row2 = CreateRow(_dockPanel.transform, "DockRow2", 6, 30);
             Button markerBtn = CreateButton(row2.transform, "BtnMarkerMode", "Place Marker Mode", out _markerModeBtnText, out _markerModeBtnImage);
             markerBtn.onClick.AddListener(() =>
             {
                 if (SpectatorMarkerManager.Instance != null)
                 {
-                    SpectatorMarkerManager.Instance.IsPlacementModeActive = !SpectatorMarkerManager.Instance.IsPlacementModeActive;
+                    bool next = !SpectatorMarkerManager.Instance.IsPlacementModeActive;
+                    SpectatorMarkerManager.Instance.IsPlacementModeActive = next;
+                    if (next)
+                    {
+                        SpectatorAnnotationManager.Instance?.SetToolMode(AnnotationToolMode.None);
+                    }
                 }
             });
             Button clearMarkersBtn = CreateButton(row2.transform, "BtnClearMarkers", "Clear Markers", out _, out _);
             clearMarkersBtn.onClick.AddListener(() => SpectatorMarkerManager.Instance?.ClearAllMarkers(true));
 
             // Row 3: Whiteboard Visibility (synced to Quest) + Clear Whiteboard
-            GameObject row3 = CreateRow(_dockPanel.transform, "DockRow3", 6, 32);
+            GameObject row3 = CreateRow(_dockPanel.transform, "DockRow3", 6, 30);
             Button wbVisBtn = CreateButton(row3.transform, "BtnToggleWhiteboard", "Hide Whiteboard [B]", out _whiteboardBtnText, out _whiteboardBtnImage);
             wbVisBtn.onClick.AddListener(() => SpectatorWhiteboard.Instance?.ToggleVisibility(true));
             Button wbClearBtn = CreateButton(row3.transform, "BtnClearWhiteboard", "Clear Whiteboard", out _, out _);
             wbClearBtn.onClick.AddListener(() => SpectatorWhiteboard.Instance?.Clear(true));
 
-            CreateText(_dockPanel.transform, "NavHint", "Drag: Orbit | WASD/QE: Move | Scroll: Zoom | F: Focus", 10, FontStyle.Normal, textSecondary, 16);
+            // Row 4: 3D Arrows & Freehand Draw Tools
+            GameObject row4 = CreateRow(_dockPanel.transform, "DockRow4", 6, 30);
+            Button arrowBtn = CreateButton(row4.transform, "BtnArrowTool", "3D Arrow [R]", out _arrowBtnText, out _arrowBtnImage);
+            arrowBtn.onClick.AddListener(() =>
+            {
+                if (SpectatorAnnotationManager.Instance != null)
+                {
+                    SpectatorAnnotationManager.Instance.ToggleToolMode(AnnotationToolMode.Arrow);
+                    if (SpectatorAnnotationManager.Instance.IsToolActive && SpectatorMarkerManager.Instance != null)
+                    {
+                        SpectatorMarkerManager.Instance.IsPlacementModeActive = false;
+                    }
+                }
+            });
+            Button lineBtn = CreateButton(row4.transform, "BtnLineTool", "3D Line [L]", out _lineBtnText, out _lineBtnImage);
+            lineBtn.onClick.AddListener(() =>
+            {
+                if (SpectatorAnnotationManager.Instance != null)
+                {
+                    SpectatorAnnotationManager.Instance.ToggleToolMode(AnnotationToolMode.DrawLine);
+                    if (SpectatorAnnotationManager.Instance.IsToolActive && SpectatorMarkerManager.Instance != null)
+                    {
+                        SpectatorMarkerManager.Instance.IsPlacementModeActive = false;
+                    }
+                }
+            });
+
+            // Row 5: Undo + Clear Annotations
+            GameObject row5 = CreateRow(_dockPanel.transform, "DockRow5", 6, 30);
+            Button undoAnnotBtn = CreateButton(row5.transform, "BtnUndoAnnot", "Undo Draw [Ctrl+Z]", out _, out _);
+            undoAnnotBtn.onClick.AddListener(() => SpectatorAnnotationManager.Instance?.UndoLastAnnotation(true));
+            Button clearAnnotBtn = CreateButton(row5.transform, "BtnClearAnnot", "Clear Arrows/Lines", out _, out _);
+            clearAnnotBtn.onClick.AddListener(() => SpectatorAnnotationManager.Instance?.ClearAllAnnotations(true));
+
+            // Row 6: Voice Chat Mute & Push-to-Talk
+            GameObject row6 = CreateRow(_dockPanel.transform, "DockRow6", 6, 30);
+            Button micBtn = CreateButton(row6.transform, "BtnVoiceMic", "Mic: MUTED (Hold [T] PTT)", out _micBtnText, out _micBtnImage);
+            micBtn.onClick.AddListener(() => SpectatorVoiceChat.Instance?.ToggleMute());
+
+            CreateText(_dockPanel.transform, "NavHint", "Drag: Orbit | WASD/QE: Move | R/L: Draw | Hold T: PTT", 10, FontStyle.Normal, textSecondary, 16);
         }
 
         private void RefreshUI()
@@ -327,7 +392,25 @@ namespace MRUKSpectator.UI
             var camMgr = SpectatorCameraStreamManager.Instance;
             var sim = SpectatorMockQuestSimulator.Instance;
             var markerMgr = SpectatorMarkerManager.Instance;
+            var annotMgr = SpectatorAnnotationManager.Instance;
+            var voice = SpectatorVoiceChat.Instance;
             var sup = SupervisorController.Instance;
+
+            // Keep Marker Placement Mode and 3D Arrow/Line drawing mutually exclusive even via hotkeys
+            bool markerModeNow = markerMgr != null && markerMgr.IsPlacementModeActive;
+            AnnotationToolMode annotNow = annotMgr != null ? annotMgr.ActiveTool : AnnotationToolMode.None;
+            if (annotNow != AnnotationToolMode.None && annotNow != _lastAnnotationTool && markerModeNow)
+            {
+                markerMgr.IsPlacementModeActive = false;
+                markerModeNow = false;
+            }
+            else if (markerModeNow && !_lastPlacementMode && annotNow != AnnotationToolMode.None)
+            {
+                annotMgr.SetToolMode(AnnotationToolMode.None);
+                annotNow = AnnotationToolMode.None;
+            }
+            _lastPlacementMode = markerModeNow;
+            _lastAnnotationTool = annotNow;
 
             bool hasLivePip = camMgr != null && camMgr.HasLivePipFrame;
             if (_pipImage != null)
@@ -339,6 +422,7 @@ namespace MRUKSpectator.UI
             {
                 _pipPlaceholderText.gameObject.SetActive(!hasLivePip);
             }
+            RefreshPipOverlayMarkers(hasLivePip, camMgr, markerMgr);
 
             bool isSimulating = sim != null && sim.IsSimulating;
             if (_simBtnText != null) _simBtnText.text = isSimulating ? "Stop Simulator [F2]" : "Simulate Quest [F2]";
@@ -349,16 +433,50 @@ namespace MRUKSpectator.UI
             if (_measureBtnImage != null) _measureBtnImage.color = measureOn ? _btnActive : _btnNormal;
 
             bool markerMode = markerMgr != null && markerMgr.IsPlacementModeActive;
-            if (_markerModeBtnText != null) _markerModeBtnText.text = markerMode ? "Marker Mode: ON" : "Place Marker Mode";
+            float markerScale = markerMgr != null ? markerMgr.MarkerScale : 1.0f;
+            if (_markerModeBtnText != null)
+            {
+                _markerModeBtnText.text = markerMode
+                    ? $"Marker Mode ({markerScale:0.0}x): ON"
+                    : $"Place Marker ({markerScale:0.0}x)";
+            }
             if (_markerModeBtnImage != null) _markerModeBtnImage.color = markerMode ? _btnActive : _btnNormal;
 
             bool wbVisible = SpectatorWhiteboard.Instance == null || SpectatorWhiteboard.Instance.IsBoardVisible;
             if (_whiteboardBtnText != null) _whiteboardBtnText.text = wbVisible ? "Hide Whiteboard [B]" : "Show Whiteboard [B]";
             if (_whiteboardBtnImage != null) _whiteboardBtnImage.color = wbVisible ? _btnNormal : _btnActive;
 
+            bool arrowActive = annotNow == AnnotationToolMode.Arrow;
+            bool lineActive = annotNow == AnnotationToolMode.DrawLine;
+            if (_arrowBtnText != null) _arrowBtnText.text = arrowActive ? "3D Arrow [R]: ON" : "3D Arrow [R]";
+            if (_arrowBtnImage != null) _arrowBtnImage.color = arrowActive ? _btnActive : _btnNormal;
+            if (_lineBtnText != null) _lineBtnText.text = lineActive ? "3D Line [L]: ON" : "3D Line [L]";
+            if (_lineBtnImage != null) _lineBtnImage.color = lineActive ? _btnActive : _btnNormal;
+
+            if (voice != null && _micBtnText != null && _micBtnImage != null)
+            {
+                string rxTag = voice.IsReceivingVoice ? " | RX Audio" : "";
+                if (voice.IsPushToTalkHeld)
+                {
+                    _micBtnText.text = "Mic: PTT [T] LIVE" + rxTag;
+                    _micBtnImage.color = _btnActive;
+                }
+                else if (!voice.IsMuted)
+                {
+                    _micBtnText.text = "Mic: LIVE (Click Mute)" + rxTag;
+                    _micBtnImage.color = _btnActive;
+                }
+                else
+                {
+                    _micBtnText.text = "Mic: MUTED (Hold [T] PTT)" + rxTag;
+                    _micBtnImage.color = _btnNormal;
+                }
+            }
+
             if (_realityStatusText != null)
             {
-                _realityStatusText.text = $"Camera: {(hasLivePip ? "LIVE" : "Offline")} | Tape: {(measureOn ? "ON" : "OFF")}";
+                int annotCount = annotMgr != null ? annotMgr.AnnotationCount : 0;
+                _realityStatusText.text = $"Camera: {(hasLivePip ? "LIVE" : "Offline")} | Tape: {(measureOn ? "ON" : "OFF")} | Draw: {annotCount}";
             }
 
             if (_supervisorStatusText != null && sup != null)
@@ -386,21 +504,147 @@ namespace MRUKSpectator.UI
             if (_fpvFeedBtnImage != null) _fpvFeedBtnImage.color = mode == PcViewMode.FirstPersonCameraFeed ? _btnActive : _btnNormal;
             if (_fpv3DBtnImage != null) _fpv3DBtnImage.color = mode == PcViewMode.FirstPerson3D ? _btnActive : _btnNormal;
 
-            bool showFullScreenFeed = mode == PcViewMode.FirstPersonCameraFeed;
-            if (_fullScreenPovBackdrop != null && _fullScreenPovBackdrop.activeSelf != showFullScreenFeed)
+            bool isFeedMode = mode == PcViewMode.FirstPersonCameraFeed;
+            bool showWaitingOverlay = isFeedMode && !hasLivePip;
+            if (_fullScreenPovHintOverlay != null && _fullScreenPovHintOverlay.activeSelf != showWaitingOverlay)
             {
-                _fullScreenPovBackdrop.SetActive(showFullScreenFeed);
+                _fullScreenPovHintOverlay.SetActive(showWaitingOverlay);
             }
-            if (showFullScreenFeed && _fullScreenPovImage != null)
+            UpdateFpvArQuad(isFeedMode && hasLivePip, camMgr);
+        }
+
+        private void EnsureFpvArQuad()
+        {
+            if (_fpvArQuad != null) return;
+            _fpvArQuad = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            _fpvArQuad.name = "FpvArCameraFeedQuad";
+            Collider col = _fpvArQuad.GetComponent<Collider>();
+            if (col != null) Destroy(col);
+
+            _fpvArQuadRenderer = _fpvArQuad.GetComponent<MeshRenderer>();
+            Shader shader = Shader.Find("Sprites/Default") ?? Shader.Find("Universal Render Pipeline/Unlit");
+            _fpvArQuadMat = new Material(shader);
+            _fpvArQuadMat.color = Color.white;
+            _fpvArQuadMat.renderQueue = 1000;
+            _fpvArQuadRenderer.sharedMaterial = _fpvArQuadMat;
+            _fpvArQuadRenderer.shadowCastingMode = ShadowCastingMode.Off;
+            _fpvArQuadRenderer.receiveShadows = false;
+            _fpvArQuad.SetActive(false);
+        }
+
+        private void UpdateFpvArQuad(bool visible, SpectatorCameraStreamManager camMgr)
+        {
+            if (_fpvArQuad == null) EnsureFpvArQuad();
+            if (_fpvArQuad == null) return;
+
+            Camera mainCam = Camera.main;
+            if (!visible || mainCam == null || camMgr == null || camMgr.LivePipTexture == null)
             {
-                _fullScreenPovImage.texture = hasLivePip ? camMgr.LivePipTexture : null;
-                _fullScreenPovImage.enabled = hasLivePip;
-                if (hasLivePip && _fullScreenPovFitter != null && camMgr.LivePipTexture != null && camMgr.LivePipTexture.height > 0)
+                if (_fpvArQuad.activeSelf) _fpvArQuad.SetActive(false);
+                return;
+            }
+
+            if (_fpvArQuad.transform.parent != mainCam.transform)
+            {
+                _fpvArQuad.transform.SetParent(mainCam.transform, false);
+            }
+
+            if (_fpvArQuadMat != null)
+            {
+                _fpvArQuadMat.mainTexture = camMgr.LivePipTexture;
+            }
+
+            float dist = Mathf.Clamp(1.0f, mainCam.nearClipPlane + 0.2f, mainCam.farClipPlane * 0.5f);
+            float quadH = 2f * dist * Mathf.Tan(mainCam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            float aspect = camMgr.LatestCameraFrame.aspect > 0.1f
+                ? camMgr.LatestCameraFrame.aspect
+                : (camMgr.LivePipTexture.height > 0 ? camMgr.LivePipTexture.width / (float)camMgr.LivePipTexture.height : 4f / 3f);
+            float quadW = quadH * aspect;
+
+            _fpvArQuad.transform.localPosition = new Vector3(0f, 0f, dist);
+            _fpvArQuad.transform.localRotation = Quaternion.identity;
+            _fpvArQuad.transform.localScale = new Vector3(quadW, quadH, 1f);
+            if (!_fpvArQuad.activeSelf) _fpvArQuad.SetActive(true);
+        }
+
+        private void RefreshPipOverlayMarkers(bool hasLivePip, SpectatorCameraStreamManager camMgr, SpectatorMarkerManager markerMgr)
+        {
+            int activeCount = 0;
+            if (hasLivePip && _pipImage != null && camMgr != null && markerMgr != null && markerMgr.Markers.Count > 0)
+            {
+                CameraFramePacket frame = camMgr.LatestCameraFrame;
+                float vFov = frame.verticalFovDegrees > 1f ? frame.verticalFovDegrees : 68f;
+                float aspect = frame.aspect > 0.1f ? frame.aspect : (4f / 3f);
+                float halfTanY = Mathf.Tan(vFov * 0.5f * Mathf.Deg2Rad);
+                float halfTanX = halfTanY * aspect;
+                Quaternion invCamRot = Quaternion.Inverse(frame.camLocalRot);
+
+                foreach (NetworkMarker marker in markerMgr.Markers)
                 {
-                    _fullScreenPovFitter.aspectRatio = camMgr.LivePipTexture.width / (float)camMgr.LivePipTexture.height;
+                    if (marker == null) continue;
+                    Vector3 camSpace = invCamRot * (marker.RoomLocalPosition - frame.camLocalPos);
+                    if (camSpace.z <= 0.05f) continue;
+
+                    float u = 0.5f * ((camSpace.x / camSpace.z) / halfTanX + 1f);
+                    float v = 0.5f * ((camSpace.y / camSpace.z) / halfTanY + 1f);
+                    if (u < 0f || u > 1f || v < 0f || v > 1f) continue;
+
+                    PipMarkerDot dot = GetOrCreatePipDot(activeCount);
+                    dot.Root.SetActive(true);
+                    dot.Rt.anchorMin = new Vector2(u, v);
+                    dot.Rt.anchorMax = new Vector2(u, v);
+                    dot.Rt.anchoredPosition = Vector2.zero;
+                    dot.Dot.color = marker.MarkerColor;
+                    dot.Label.text = string.IsNullOrEmpty(marker.MarkerLabel) ? "*" : marker.MarkerLabel;
+                    activeCount++;
                 }
-                if (_fullScreenPovHint != null) _fullScreenPovHint.gameObject.SetActive(!hasLivePip);
             }
+
+            for (int i = activeCount; i < _pipDots.Count; i++)
+            {
+                if (_pipDots[i].Root.activeSelf) _pipDots[i].Root.SetActive(false);
+            }
+        }
+
+        private PipMarkerDot GetOrCreatePipDot(int index)
+        {
+            while (_pipDots.Count <= index)
+            {
+                GameObject root = new GameObject("PipOverlayDot_" + _pipDots.Count);
+                root.transform.SetParent(_pipImage.transform, false);
+                RectTransform rt = root.AddComponent<RectTransform>();
+                rt.sizeDelta = new Vector2(10f, 10f);
+                rt.pivot = new Vector2(0.5f, 0.5f);
+
+                Image dot = root.AddComponent<Image>();
+                dot.raycastTarget = false;
+                Outline dotOutline = root.AddComponent<Outline>();
+                dotOutline.effectColor = Color.white;
+                dotOutline.effectDistance = new Vector2(1f, -1f);
+
+                GameObject lblGo = new GameObject("Label");
+                lblGo.transform.SetParent(root.transform, false);
+                RectTransform lblRt = lblGo.AddComponent<RectTransform>();
+                lblRt.anchorMin = new Vector2(0.5f, 1f);
+                lblRt.anchorMax = new Vector2(0.5f, 1f);
+                lblRt.pivot = new Vector2(0.5f, 0f);
+                lblRt.anchoredPosition = new Vector2(0f, 2f);
+                lblRt.sizeDelta = new Vector2(80f, 16f);
+
+                Text lbl = lblGo.AddComponent<Text>();
+                lbl.font = _uiFont;
+                lbl.fontSize = 9;
+                lbl.fontStyle = FontStyle.Bold;
+                lbl.color = Color.white;
+                lbl.alignment = TextAnchor.LowerCenter;
+                lbl.raycastTarget = false;
+                Shadow lblShadow = lblGo.AddComponent<Shadow>();
+                lblShadow.effectColor = new Color(0f, 0f, 0f, 0.85f);
+                lblShadow.effectDistance = new Vector2(1f, -1f);
+
+                _pipDots.Add(new PipMarkerDot { Root = root, Rt = rt, Dot = dot, Label = lbl });
+            }
+            return _pipDots[index];
         }
 
         private GameObject CreateRow(Transform parent, string name, float spacing, float height)

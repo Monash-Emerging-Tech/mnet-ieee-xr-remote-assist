@@ -24,7 +24,11 @@ namespace MRUKSpectator.Network
         WhiteboardVisibility = 23,
         SupervisorState = 30,
         CameraRigPose = 31,
-        CameraFrame = 41
+        CameraFrame = 41,
+        SpawnArrow = 50,
+        SpawnStroke = 51,
+        ClearAnnotations = 52,
+        UndoAnnotation = 53
     }
 
     [Serializable]
@@ -536,6 +540,111 @@ namespace MRUKSpectator.Network
                     verticalFovDegrees = vFov,
                     aspect = aspect,
                     jpegBytes = jpegBytes
+                };
+            }
+        }
+    }
+
+    [Serializable]
+    public struct ArrowAnnotationPacket
+    {
+        public string id;
+        public Vector3 startLocal;
+        public Vector3 endLocal;
+        public Color32 color;
+
+        public static byte[] Serialize(ArrowAnnotationPacket packet)
+        {
+            using (var ms = new MemoryStream(64))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.id ?? Guid.NewGuid().ToString("N").Substring(0, 8));
+                writer.Write(packet.startLocal.x);
+                writer.Write(packet.startLocal.y);
+                writer.Write(packet.startLocal.z);
+                writer.Write(packet.endLocal.x);
+                writer.Write(packet.endLocal.y);
+                writer.Write(packet.endLocal.z);
+                writer.Write(packet.color.r);
+                writer.Write(packet.color.g);
+                writer.Write(packet.color.b);
+                writer.Write(packet.color.a);
+                return ms.ToArray();
+            }
+        }
+
+        public static ArrowAnnotationPacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                return new ArrowAnnotationPacket
+                {
+                    id = reader.ReadString(),
+                    startLocal = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    endLocal = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    color = new Color32(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), reader.ReadByte())
+                };
+            }
+        }
+    }
+
+    [Serializable]
+    public struct StrokeAnnotationPacket
+    {
+        public string id;
+        public Color32 color;
+        public float width;
+        public Vector3[] localPoints;
+
+        public static byte[] Serialize(StrokeAnnotationPacket packet)
+        {
+            int count = packet.localPoints != null ? Mathf.Min(packet.localPoints.Length, 512) : 0;
+            using (var ms = new MemoryStream(32 + count * 12))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.id ?? Guid.NewGuid().ToString("N").Substring(0, 8));
+                writer.Write(packet.color.r);
+                writer.Write(packet.color.g);
+                writer.Write(packet.color.b);
+                writer.Write(packet.color.a);
+                writer.Write(packet.width > 0f ? packet.width : 0.015f);
+                writer.Write(count);
+                for (int i = 0; i < count; i++)
+                {
+                    Vector3 p = packet.localPoints[i];
+                    writer.Write(p.x);
+                    writer.Write(p.y);
+                    writer.Write(p.z);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static StrokeAnnotationPacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                string id = reader.ReadString();
+                Color32 color = new Color32(reader.ReadByte(), reader.ReadByte(), reader.ReadByte(), reader.ReadByte());
+                float width = reader.ReadSingle();
+                int count = reader.ReadInt32();
+                if (count < 0 || count > 512)
+                {
+                    throw new InvalidDataException($"Invalid StrokeAnnotation point count: {count}");
+                }
+                Vector3[] points = new Vector3[count];
+                for (int i = 0; i < count; i++)
+                {
+                    points[i] = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                }
+                return new StrokeAnnotationPacket
+                {
+                    id = id,
+                    color = color,
+                    width = width,
+                    localPoints = points
                 };
             }
         }

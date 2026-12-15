@@ -13,13 +13,17 @@ namespace MRUKSpectator.Markers
     {
         [Header("Marker Metadata")]
         [SerializeField] private string _markerId;
-        [SerializeField] private string _markerLabel = "Point";
+        [SerializeField] private string _markerLabel = "1";
         [SerializeField] private Color _markerColor = new Color(0.143f, 0.690f, 0.868f, 1f); // MRUK Cyan
         [SerializeField] private float _markerRadius = 0.05f; // 10cm diameter
+
+        public const float MinScale = 0.35f;
+        public const float MaxScale = 3.0f;
 
         public string MarkerId => _markerId;
         public string MarkerLabel => _markerLabel;
         public Color MarkerColor => _markerColor;
+        public float MarkerScale { get; private set; } = 1.0f;
         public Vector3 RoomLocalPosition { get; private set; }
         public Quaternion RoomLocalRotation { get; private set; } = Quaternion.identity;
 
@@ -46,6 +50,7 @@ namespace MRUKSpectator.Markers
             _markerLabel = packet.label;
 
             if (_textMesh != null) _textMesh.text = _markerLabel;
+            SetScale(packet.scale > 0.01f ? packet.scale : 1.0f);
             ApplyColor();
             UpdateTransformToRoom();
         }
@@ -59,8 +64,14 @@ namespace MRUKSpectator.Markers
                 localRotation = RoomLocalRotation,
                 color = _markerColor,
                 label = _markerLabel,
-                scale = _markerRadius * 2f
+                scale = MarkerScale
             };
+        }
+
+        public void SetScale(float scale)
+        {
+            MarkerScale = Mathf.Clamp(scale, MinScale, MaxScale);
+            transform.localScale = Vector3.one * MarkerScale;
         }
 
         public void SetColor(Color color)
@@ -115,21 +126,19 @@ namespace MRUKSpectator.Markers
 
         private void BuildSimpleVisual()
         {
-            // 1. Base Puck / Disc resting on the surface face
+            // 1. Base Puck / Disc resting on the surface face (5.2cm diameter, 5mm height at 1.0x)
             GameObject disc = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
             disc.name = "PuckBase";
             disc.transform.SetParent(transform, false);
-            // Cylinder in Unity is 2 units tall, 1 unit diameter.
-            // Scale: diameter 0.12m, height 0.008m (8mm)
-            disc.transform.localScale = new Vector3(0.12f, 0.004f, 0.12f);
-            disc.transform.localPosition = new Vector3(0f, 0.004f, 0f);
+            disc.transform.localScale = new Vector3(0.052f, 0.0025f, 0.052f);
+            disc.transform.localPosition = new Vector3(0f, 0.0025f, 0f);
 
-            // 2. Central Beacon Dome
+            // 2. Central Beacon Dome (2.6cm sphere at 1.0x)
             GameObject dome = GameObject.CreatePrimitive(PrimitiveType.Sphere);
             dome.name = "BeaconDome";
             dome.transform.SetParent(transform, false);
-            dome.transform.localScale = new Vector3(0.06f, 0.06f, 0.06f);
-            dome.transform.localPosition = new Vector3(0f, 0.025f, 0f);
+            dome.transform.localScale = new Vector3(0.026f, 0.026f, 0.026f);
+            dome.transform.localPosition = new Vector3(0f, 0.012f, 0f);
 
             // Remove default primitive colliders from children and add single root collider
             if (disc.TryGetComponent(out Collider dc)) Destroy(dc);
@@ -137,8 +146,8 @@ namespace MRUKSpectator.Markers
 
             SphereCollider rootCol = GetComponent<SphereCollider>();
             if (rootCol == null) rootCol = gameObject.AddComponent<SphereCollider>();
-            rootCol.center = new Vector3(0f, 0.03f, 0f);
-            rootCol.radius = 0.07f;
+            rootCol.center = new Vector3(0f, 0.015f, 0f);
+            rootCol.radius = 0.036f;
 
             // Shared illuminated material
             Shader litShader = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
@@ -149,16 +158,18 @@ namespace MRUKSpectator.Markers
             // 3. Floating 3D Text Label
             GameObject labelGo = new GameObject("Label");
             labelGo.transform.SetParent(transform, false);
-            labelGo.transform.localPosition = new Vector3(0f, 0.08f, 0f);
+            labelGo.transform.localPosition = new Vector3(0f, 0.042f, 0f);
             _labelTransform = labelGo.transform;
             _textMesh = labelGo.AddComponent<TextMesh>();
             _textMesh.text = _markerLabel;
-            _textMesh.fontSize = 24;
-            _textMesh.characterSize = 0.012f;
+            _textMesh.fontSize = 28;
+            _textMesh.fontStyle = FontStyle.Bold;
+            _textMesh.characterSize = 0.0065f;
             _textMesh.alignment = TextAlignment.Center;
             _textMesh.anchor = TextAnchor.MiddleCenter;
             _textMesh.color = Color.white;
 
+            transform.localScale = Vector3.one * MarkerScale;
             ApplyColor();
         }
 

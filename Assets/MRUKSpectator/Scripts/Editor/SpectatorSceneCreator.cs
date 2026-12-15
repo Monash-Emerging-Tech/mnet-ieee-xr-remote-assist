@@ -86,6 +86,8 @@ namespace MRUKSpectator.Editor
             mgrGo.AddComponent<SpectatorServer>();
             mgrGo.AddComponent<SpectatorRoomManager>();
             mgrGo.AddComponent<SpectatorMarkerManager>();
+            mgrGo.AddComponent<SpectatorAnnotationManager>();
+            mgrGo.AddComponent<SpectatorVoiceChat>();
             mgrGo.AddComponent<SupervisorController>();
             mgrGo.AddComponent<SpectatorCameraStreamManager>();
             mgrGo.AddComponent<SpectatorMockQuestSimulator>();
@@ -128,6 +130,9 @@ namespace MRUKSpectator.Editor
                 GameObject senderGo = new GameObject("QuestSender");
                 senderGo.AddComponent<QuestSender>();
                 senderGo.AddComponent<SpectatorMarkerManager>();
+                senderGo.AddComponent<SpectatorAnnotationManager>();
+                senderGo.AddComponent<SpectatorVoiceChat>();
+                senderGo.AddComponent<QuestSettingsMenu>();
                 senderGo.AddComponent<SupervisorPresenceView>();
                 senderGo.AddComponent<QuestRealityCapture>();
             }
@@ -136,6 +141,18 @@ namespace MRUKSpectator.Editor
                 if (sender.GetComponent<SpectatorMarkerManager>() == null)
                 {
                     sender.gameObject.AddComponent<SpectatorMarkerManager>();
+                }
+                if (sender.GetComponent<SpectatorAnnotationManager>() == null)
+                {
+                    sender.gameObject.AddComponent<SpectatorAnnotationManager>();
+                }
+                if (sender.GetComponent<SpectatorVoiceChat>() == null)
+                {
+                    sender.gameObject.AddComponent<SpectatorVoiceChat>();
+                }
+                if (sender.GetComponent<QuestSettingsMenu>() == null)
+                {
+                    sender.gameObject.AddComponent<QuestSettingsMenu>();
                 }
                 if (sender.GetComponent<SupervisorPresenceView>() == null)
                 {

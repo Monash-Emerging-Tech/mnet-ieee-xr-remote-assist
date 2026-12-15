@@ -50,6 +50,10 @@ namespace MRUKSpectator.Network
         public event Action<WhiteboardPosePacket> OnWhiteboardPoseReceived;
         public event Action<bool> OnWhiteboardVisibilityReceived;
         public event Action<SupervisorStatePacket> OnSupervisorStateReceived;
+        public event Action<ArrowAnnotationPacket> OnArrowSpawnReceived;
+        public event Action<StrokeAnnotationPacket> OnStrokeSpawnReceived;
+        public event Action OnAnnotationsClearReceived;
+        public event Action OnAnnotationUndoReceived;
 
         private string _resolvedPcIp = "";
         private TcpClient _tcpClient;
@@ -83,6 +87,10 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<WhiteboardPosePacket> _whiteboardPoseQueue = new();
         private readonly ConcurrentQueue<bool> _whiteboardVisibilityQueue = new();
         private readonly ConcurrentQueue<SupervisorStatePacket> _supervisorStateQueue = new();
+        private readonly ConcurrentQueue<ArrowAnnotationPacket> _spawnArrowQueue = new();
+        private readonly ConcurrentQueue<StrokeAnnotationPacket> _spawnStrokeQueue = new();
+        private readonly ConcurrentQueue<bool> _clearAnnotationsQueue = new();
+        private readonly ConcurrentQueue<bool> _undoAnnotationQueue = new();
 
         private void Awake()
         {
@@ -112,6 +120,21 @@ namespace MRUKSpectator.Network
             if (!TryGetComponent<MRUKSpectator.RealityCapture.QuestRealityCapture>(out _))
             {
                 gameObject.AddComponent<MRUKSpectator.RealityCapture.QuestRealityCapture>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.Markers.SpectatorAnnotationManager>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Markers.SpectatorAnnotationManager>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.UI.QuestSettingsMenu>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.UI.QuestSettingsMenu>();
+            }
+
+            if (!TryGetComponent<SpectatorVoiceChat>(out _))
+            {
+                gameObject.AddComponent<SpectatorVoiceChat>();
             }
         }
 
@@ -363,6 +386,26 @@ namespace MRUKSpectator.Network
             if (hasSupervisorState)
             {
                 OnSupervisorStateReceived?.Invoke(latestSupervisorState);
+            }
+
+            while (_spawnArrowQueue.TryDequeue(out var arrow))
+            {
+                OnArrowSpawnReceived?.Invoke(arrow);
+            }
+
+            while (_spawnStrokeQueue.TryDequeue(out var stroke))
+            {
+                OnStrokeSpawnReceived?.Invoke(stroke);
+            }
+
+            while (_clearAnnotationsQueue.TryDequeue(out _))
+            {
+                OnAnnotationsClearReceived?.Invoke();
+            }
+
+            while (_undoAnnotationQueue.TryDequeue(out _))
+            {
+                OnAnnotationUndoReceived?.Invoke();
             }
 
             // Stream continuous 60Hz pose to PC
@@ -802,6 +845,22 @@ namespace MRUKSpectator.Network
                             case PacketType.SupervisorState:
                                 _supervisorStateQueue.Enqueue(SupervisorStatePacket.Deserialize(payload));
                                 break;
+
+                            case PacketType.SpawnArrow:
+                                _spawnArrowQueue.Enqueue(ArrowAnnotationPacket.Deserialize(payload));
+                                break;
+
+                            case PacketType.SpawnStroke:
+                                _spawnStrokeQueue.Enqueue(StrokeAnnotationPacket.Deserialize(payload));
+                                break;
+
+                            case PacketType.ClearAnnotations:
+                                _clearAnnotationsQueue.Enqueue(true);
+                                break;
+
+                            case PacketType.UndoAnnotation:
+                                _undoAnnotationQueue.Enqueue(true);
+                                break;
                         }
                     }
                     else
@@ -875,6 +934,26 @@ namespace MRUKSpectator.Network
         public void SendCameraRigPose(CameraRigPosePacket packet)
         {
             SendPacket(PacketType.CameraRigPose, CameraRigPosePacket.Serialize(packet));
+        }
+
+        public void SendArrowSpawn(ArrowAnnotationPacket packet)
+        {
+            SendPacket(PacketType.SpawnArrow, ArrowAnnotationPacket.Serialize(packet));
+        }
+
+        public void SendStrokeSpawn(StrokeAnnotationPacket packet)
+        {
+            SendPacket(PacketType.SpawnStroke, StrokeAnnotationPacket.Serialize(packet));
+        }
+
+        public void SendAnnotationsClear()
+        {
+            SendPacket(PacketType.ClearAnnotations, Array.Empty<byte>());
+        }
+
+        public void SendAnnotationUndo()
+        {
+            SendPacket(PacketType.UndoAnnotation, Array.Empty<byte>());
         }
 
         public void ConfigureHeadsetEffectsAndOcclusion()

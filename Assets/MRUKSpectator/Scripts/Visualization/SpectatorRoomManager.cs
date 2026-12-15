@@ -30,6 +30,8 @@ namespace MRUKSpectator.Visualization
         private bool _isCeilingHidden = true;
         private Bounds _roomBounds;
         private readonly List<GameObject> _ceilingObjects = new();
+        private readonly List<MeshRenderer> _roomRenderers = new();
+        private bool _arHideRoomVisuals;
 
         public bool HasRoomLoaded { get; private set; }
         public int AnchorCount { get; private set; }
@@ -45,6 +47,30 @@ namespace MRUKSpectator.Visualization
                 _roomMeshColor = value;
                 MRUKRoom room = MRUK.Instance != null ? MRUK.Instance.GetCurrentRoom() : null;
                 if (room != null) ApplyRoomStyling(room);
+            }
+        }
+
+        /// <summary>
+        /// Hides or restores only the room anchor MeshRenderers (leaving Colliders active)
+        /// so PC-side First-Person AR overlay renders 3D annotations over live passthrough video.
+        /// </summary>
+        public void SetRoomVisualsHiddenForAr(bool hidden)
+        {
+            if (_arHideRoomVisuals == hidden) return;
+            _arHideRoomVisuals = hidden;
+            for (int i = 0; i < _roomRenderers.Count; i++)
+            {
+                MeshRenderer r = _roomRenderers[i];
+                if (r == null) continue;
+                if (hidden)
+                {
+                    r.enabled = false;
+                }
+                else
+                {
+                    bool isHiddenCeiling = _isCeilingHidden && _ceilingObjects.Contains(r.gameObject);
+                    r.enabled = !isHiddenCeiling;
+                }
             }
         }
 
@@ -92,6 +118,14 @@ namespace MRUKSpectator.Visualization
             if (!TryGetComponent<MRUKSpectator.UI.SpectatorCollaborationHUD>(out _))
             {
                 gameObject.AddComponent<MRUKSpectator.UI.SpectatorCollaborationHUD>();
+            }
+            if (!TryGetComponent<MRUKSpectator.Markers.SpectatorAnnotationManager>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Markers.SpectatorAnnotationManager>();
+            }
+            if (!TryGetComponent<SpectatorVoiceChat>(out _))
+            {
+                gameObject.AddComponent<SpectatorVoiceChat>();
             }
         }
 
@@ -186,6 +220,7 @@ namespace MRUKSpectator.Visualization
         private void GenerateRoomMeshes(MRUKRoom room)
         {
             _ceilingObjects.Clear();
+            _roomRenderers.Clear();
             Material roomMaterial;
             if (_customRoomMaterial != null)
             {
@@ -310,6 +345,8 @@ namespace MRUKSpectator.Visualization
 
                 meshRenderer.sharedMaterial = roomMaterial;
                 meshRenderer.shadowCastingMode = ShadowCastingMode.On;
+                _roomRenderers.Add(meshRenderer);
+                if (_arHideRoomVisuals) meshRenderer.enabled = false;
             }
         }
 

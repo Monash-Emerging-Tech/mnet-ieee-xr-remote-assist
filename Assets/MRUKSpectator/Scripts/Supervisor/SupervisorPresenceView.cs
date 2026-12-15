@@ -44,10 +44,19 @@ namespace MRUKSpectator.Supervisor
         private float _lastSendTime;
         private float _lastValidHandHoldTime;
 
+        public static SupervisorPresenceView Instance { get; private set; }
+
+        public bool AllowRigGrab { get; set; } = true;
         public bool IsRigGrabbed => _grabSource != GrabSource.None;
 
         private void Awake()
         {
+            if (Instance != null && Instance != this)
+            {
+                Destroy(this);
+                return;
+            }
+            Instance = this;
             _visual = new GameObject("SupervisorCameraRigHost").AddComponent<SupervisorDroneVisual>();
             _visual.SetGrabbable(true);
         }
@@ -59,6 +68,7 @@ namespace MRUKSpectator.Supervisor
 
         private void OnDestroy()
         {
+            if (Instance == this) Instance = null;
             if (_subscribed && QuestSender.Instance != null)
             {
                 QuestSender.Instance.OnSupervisorStateReceived -= HandleSupervisorState;
@@ -102,6 +112,11 @@ namespace MRUKSpectator.Supervisor
                 EndGrab(room, sendRelease: true);
             }
 
+            if (!AllowRigGrab && IsRigGrabbed)
+            {
+                EndGrab(room, sendRelease: true);
+            }
+
             if (state.DroneVisible)
             {
                 if (!IsRigGrabbed)
@@ -109,7 +124,7 @@ namespace MRUKSpectator.Supervisor
                     _visual.SetDronePose(
                         SupervisorRoomSpace.LocalToWorldPoint(room, state.dronePosition),
                         SupervisorRoomSpace.LocalToWorldRotation(room, state.droneRotation));
-                    CheckForGrabStart();
+                    if (AllowRigGrab) CheckForGrabStart();
                 }
                 else
                 {
@@ -126,7 +141,7 @@ namespace MRUKSpectator.Supervisor
 
         private void CheckForGrabStart()
         {
-            if (WhiteboardDraggable.AnyWhiteboardGrabbed || _visual.RigTransform == null || _visual.GrabCollider == null)
+            if (!AllowRigGrab || WhiteboardDraggable.AnyWhiteboardGrabbed || _visual.RigTransform == null || _visual.GrabCollider == null)
             {
                 return;
             }
