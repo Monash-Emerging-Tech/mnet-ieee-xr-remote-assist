@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Meta.XR.MRUtilityKit;
 using MRUKSpectator.Markers;
+using MRUKSpectator.Models;
 using MRUKSpectator.Network;
 using MRUKSpectator.Supervisor;
 using MRUKSpectator.Whiteboard;
@@ -26,6 +27,7 @@ namespace MRUKSpectator.UI
         public bool IsOpen { get; private set; }
         public bool RoomOutlinesVisible { get; private set; } = true;
         public bool HandOverlaysVisible { get; private set; } = true;
+        public bool ControllerOverlaysVisible { get; private set; } = false;
 
         private const float PanelWidth = 380f;
         private const float PanelHeight = 450f;
@@ -118,6 +120,11 @@ namespace MRUKSpectator.UI
             Instance = this;
             BuildWorldMenu();
             _menuRoot.SetActive(false);
+        }
+
+        private void Start()
+        {
+            ApplyControllerOverlayVisibility();
         }
 
         private void OnDestroy()
@@ -636,6 +643,24 @@ namespace MRUKSpectator.UI
             ApplyHandOverlayVisibility();
         }
 
+        private void ToggleControllerOverlays()
+        {
+            ControllerOverlaysVisible = !ControllerOverlaysVisible;
+            ApplyControllerOverlayVisibility();
+        }
+
+        private void ApplyControllerOverlayVisibility()
+        {
+            var helpers = FindObjectsByType<OVRControllerHelper>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            for (int i = 0; i < helpers.Length; i++)
+            {
+                OVRControllerHelper helper = helpers[i];
+                if (helper == null) continue;
+                helper.enabled = ControllerOverlaysVisible;
+                SetChildRenderersEnabled(helper.gameObject, ControllerOverlaysVisible);
+            }
+        }
+
         private void ApplyHandOverlayVisibility()
         {
             // Disable OVRMeshRenderer/OVRSkeletonRenderer components so their Update() loops
@@ -822,6 +847,11 @@ namespace MRUKSpectator.UI
                 () => HandOverlaysVisible,
                 ToggleHandOverlays);
 
+            AddMenuButton(contentGo.transform, "ControllerOverlaysBtn", true, 42f, 334f,
+                () => ControllerOverlaysVisible ? "Controller Overlay: ON" : "Controller Overlay: OFF",
+                () => ControllerOverlaysVisible,
+                ToggleControllerOverlays);
+
             AddMenuButton(contentGo.transform, "DrawBtn", true, 42f, 334f,
                 () => (SpectatorAnnotationManager.Instance != null && SpectatorAnnotationManager.Instance.QuestDrawEnabled) ? "3D Draw (R-Trigger): ON" : "3D Draw (R-Trigger): OFF",
                 () => SpectatorAnnotationManager.Instance != null && SpectatorAnnotationManager.Instance.QuestDrawEnabled,
@@ -832,6 +862,10 @@ namespace MRUKSpectator.UI
 
             AddMenuButton(contentGo.transform, "ClearAnnotBtn", true, 42f, 334f,
                 () => "Clear 3D Arrows & Lines", () => false, () => SpectatorAnnotationManager.Instance?.ClearAllAnnotations(true));
+
+            AddMenuButton(contentGo.transform, "ClearModelsBtn", true, 42f, 334f,
+                () => $"Clear 3D Models ({SpectatorModelManager.Instance?.ModelCount ?? 0})", () => false,
+                () => SpectatorModelManager.Instance?.ClearAllModels(true));
 
             // Fixed footer controls (non-scrollable)
             GameObject footerGo = new GameObject("FooterRow");

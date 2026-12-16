@@ -54,6 +54,10 @@ namespace MRUKSpectator.Network
         public event Action<StrokeAnnotationPacket> OnStrokeSpawnReceived;
         public event Action OnAnnotationsClearReceived;
         public event Action OnAnnotationUndoReceived;
+        public event Action<ModelSpawnPacket> OnModelSpawnReceived;
+        public event Action<ModelPosePacket> OnModelPoseReceived;
+        public event Action<string> OnModelDeleteReceived;
+        public event Action OnModelsClearReceived;
 
         private string _resolvedPcIp = "";
         private TcpClient _tcpClient;
@@ -91,6 +95,10 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<StrokeAnnotationPacket> _spawnStrokeQueue = new();
         private readonly ConcurrentQueue<bool> _clearAnnotationsQueue = new();
         private readonly ConcurrentQueue<bool> _undoAnnotationQueue = new();
+        private readonly ConcurrentQueue<ModelSpawnPacket> _spawnModelQueue = new();
+        private readonly ConcurrentQueue<ModelPosePacket> _moveModelQueue = new();
+        private readonly ConcurrentQueue<string> _deleteModelQueue = new();
+        private readonly ConcurrentQueue<bool> _clearModelsQueue = new();
 
         private void Awake()
         {
@@ -132,9 +140,19 @@ namespace MRUKSpectator.Network
                 gameObject.AddComponent<MRUKSpectator.UI.QuestSettingsMenu>();
             }
 
+            if (!TryGetComponent<MRUKSpectator.UI.QuestFarRayVisualizer>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.UI.QuestFarRayVisualizer>();
+            }
+
             if (!TryGetComponent<SpectatorVoiceChat>(out _))
             {
                 gameObject.AddComponent<SpectatorVoiceChat>();
+            }
+
+            if (!TryGetComponent<MRUKSpectator.Models.SpectatorModelManager>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Models.SpectatorModelManager>();
             }
         }
 
@@ -406,6 +424,26 @@ namespace MRUKSpectator.Network
             while (_undoAnnotationQueue.TryDequeue(out _))
             {
                 OnAnnotationUndoReceived?.Invoke();
+            }
+
+            while (_spawnModelQueue.TryDequeue(out var modelSpawn))
+            {
+                OnModelSpawnReceived?.Invoke(modelSpawn);
+            }
+
+            while (_moveModelQueue.TryDequeue(out var modelPose))
+            {
+                OnModelPoseReceived?.Invoke(modelPose);
+            }
+
+            while (_deleteModelQueue.TryDequeue(out var delModelId))
+            {
+                OnModelDeleteReceived?.Invoke(delModelId);
+            }
+
+            while (_clearModelsQueue.TryDequeue(out _))
+            {
+                OnModelsClearReceived?.Invoke();
             }
 
             // Stream continuous 60Hz pose to PC
@@ -861,6 +899,22 @@ namespace MRUKSpectator.Network
                             case PacketType.UndoAnnotation:
                                 _undoAnnotationQueue.Enqueue(true);
                                 break;
+
+                            case PacketType.SpawnModel:
+                                _spawnModelQueue.Enqueue(ModelSpawnPacket.Deserialize(payload));
+                                break;
+
+                            case PacketType.MoveModel:
+                                _moveModelQueue.Enqueue(ModelPosePacket.Deserialize(payload));
+                                break;
+
+                            case PacketType.DeleteModel:
+                                _deleteModelQueue.Enqueue(Encoding.UTF8.GetString(payload ?? Array.Empty<byte>()));
+                                break;
+
+                            case PacketType.ClearModels:
+                                _clearModelsQueue.Enqueue(true);
+                                break;
                         }
                     }
                     else
@@ -954,6 +1008,26 @@ namespace MRUKSpectator.Network
         public void SendAnnotationUndo()
         {
             SendPacket(PacketType.UndoAnnotation, Array.Empty<byte>());
+        }
+
+        public void SendModelSpawn(ModelSpawnPacket packet)
+        {
+            SendPacket(PacketType.SpawnModel, ModelSpawnPacket.Serialize(packet));
+        }
+
+        public void SendModelPose(ModelPosePacket packet)
+        {
+            SendPacket(PacketType.MoveModel, ModelPosePacket.Serialize(packet));
+        }
+
+        public void SendModelDelete(string modelId)
+        {
+            SendPacket(PacketType.DeleteModel, Encoding.UTF8.GetBytes(modelId ?? string.Empty));
+        }
+
+        public void SendModelsClear()
+        {
+            SendPacket(PacketType.ClearModels, Array.Empty<byte>());
         }
 
         public void ConfigureHeadsetEffectsAndOcclusion()

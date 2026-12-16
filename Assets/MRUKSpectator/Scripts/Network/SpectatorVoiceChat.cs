@@ -66,16 +66,23 @@ namespace MRUKSpectator.Network
         private bool _captureHasPrev;
         private readonly byte[] _sendPacketBuffer = new byte[HeaderSize + FrameSamples];
 
-        // Playback jitter buffer & interpolation state
-        private readonly float[] _ringBuffer = new float[RingCapacity];
+        // Per-sender playback jitter buffers & mixing state
+        private class SenderStream
+        {
+            public readonly float[] RingBuffer = new float[RingCapacity];
+            public int RingWrite;
+            public int RingRead;
+            public int RingCount;
+            public bool IsPlayingBuffer;
+            public float ResamplePhase;
+            public float PrevSample;
+            public float CurrSample;
+            public long LastReceiveTicks;
+        }
+
+        private readonly Dictionary<string, SenderStream> _senderStreams = new();
+        private readonly List<SenderStream> _senderList = new();
         private readonly object _ringLock = new();
-        private int _ringWrite;
-        private int _ringRead;
-        private int _ringCount;
-        private bool _isPlayingBuffer;
-        private float _resamplePhase;
-        private float _prevPlaySample;
-        private float _currPlaySample;
 
         private long _lastReceiveTicks = long.MinValue / 2;
         private string _lastRemoteIp;
@@ -178,12 +185,13 @@ namespace MRUKSpectator.Network
                     bool isMuLaw = data[0] == 'M' && data[1] == 'V' && data[2] == 'O' && data[3] == 'I';
                     if (!isPcm16 && !isMuLaw) continue;
 
+                    string rawIp = remote.Address.ToString();
+                    string senderIp = rawIp.StartsWith("::ffff:", StringComparison.OrdinalIgnoreCase) ? rawIp.Substring(7) : rawIp;
                     lock (_remoteLock)
                     {
-                        string ip = remote.Address.ToString();
-                        if (ip != "127.0.0.1" && ip != "::1")
+                        if (senderIp != "127.0.0.1" && senderIp != "::1")
                         {
-                            _lastRemoteIp = ip;
+                            _lastRemoteIp = senderIp;
                         }
                     }
 
@@ -191,8 +199,16 @@ namespace MRUKSpectator.Network
                     int sampleCount = isPcm16 ? payloadBytes / 2 : payloadBytes;
                     if (sampleCount <= 0) continue;
 
+                    long nowTicks = DateTime.UtcNow.Ticks;
                     lock (_ringLock)
                     {
+                        if (!_senderStreams.TryGetValue(senderIp, out SenderStream stream))
+                        {
+                            stream = new SenderStream();
+                            _senderStreams[senderIp] = stream;
+                            _senderList.Add(stream);
+                        }
+
                         for (int i = 0; i < sampleCount; i++)
                         {
                             float s;
@@ -207,20 +223,36 @@ namespace MRUKSpectator.Network
                                 s = MuLawToLinear(data[HeaderSize + i]);
                             }
 
-                            _ringBuffer[_ringWrite] = s;
-                            _ringWrite = (_ringWrite + 1) % RingCapacity;
-                            if (_ringCount < MaxBufferedSamples)
+                            stream.RingBuffer[stream.RingWrite] = s;
+                            stream.RingWrite = (stream.RingWrite + 1) % RingCapacity;
+                            if (stream.RingCount < MaxBufferedSamples)
                             {
-                                _ringCount++;
+                                stream.RingCount++;
                             }
                             else
                             {
-                                _ringRead = (_ringRead + 1) % RingCapacity;
+                                stream.RingRead = (stream.RingRead + 1) % RingCapacity;
+                            }
+                        }
+                        stream.LastReceiveTicks = nowTicks;
+                    }
+
+                    Interlocked.Exchange(ref _lastReceiveTicks, nowTicks);
+
+                    // Relay incoming headset audio to all other connected headsets (excluding sender)
+                    var srv = SpectatorServer.Instance;
+                    if (srv != null && srv.IsRunning)
+                    {
+                        List<string> ips = srv.GetConnectedClientIps();
+                        for (int i = 0; i < ips.Count; i++)
+                        {
+                            string targetIp = ips[i];
+                            if (!string.Equals(targetIp, senderIp, StringComparison.OrdinalIgnoreCase))
+                            {
+                                TrySendBufferToIp(targetIp, data, data.Length);
                             }
                         }
                     }
-
-                    Interlocked.Exchange(ref _lastReceiveTicks, DateTime.UtcNow.Ticks);
                 }
                 catch (SocketException)
                 {
@@ -438,11 +470,16 @@ namespace MRUKSpectator.Network
 
         private void TrySendToIp(string ip)
         {
+            TrySendBufferToIp(ip, _sendPacketBuffer, _sendPacketBuffer.Length);
+        }
+
+        private void TrySendBufferToIp(string ip, byte[] buffer, int length)
+        {
             try
             {
-                if (IPAddress.TryParse(ip, out IPAddress addr))
+                if (_udp != null && IPAddress.TryParse(ip, out IPAddress addr))
                 {
-                    _udp.Send(_sendPacketBuffer, _sendPacketBuffer.Length, new IPEndPoint(addr, _voicePort));
+                    _udp.Send(buffer, length, new IPEndPoint(addr, _voicePort));
                 }
             }
             catch { }
@@ -452,93 +489,113 @@ namespace MRUKSpectator.Network
         {
             if (data == null || data.Length == 0 || channels <= 0) return;
 
+            Array.Clear(data, 0, data.Length);
             int frames = data.Length / channels;
             float step = (float)MicSampleRate / Mathf.Max(8000, _outputSampleRate);
+            long nowTicks = DateTime.UtcNow.Ticks;
+            bool mixedAny = false;
 
             lock (_ringLock)
             {
-                if (!_isPlayingBuffer)
+                for (int s = 0; s < _senderList.Count; s++)
                 {
-                    if (_ringCount >= PreBufferSamples)
+                    SenderStream stream = _senderList[s];
+                    if (stream.RingCount == 0 && !stream.IsPlayingBuffer &&
+                        Mathf.Abs(stream.CurrSample) < 0.0001f &&
+                        (nowTicks - stream.LastReceiveTicks) > TimeSpan.TicksPerSecond * 3)
                     {
-                        _isPlayingBuffer = true;
-                        _prevPlaySample = _currPlaySample;
-                        if (_ringCount > 0)
-                        {
-                            _currPlaySample = _ringBuffer[_ringRead];
-                            _ringRead = (_ringRead + 1) % RingCapacity;
-                            _ringCount--;
-                        }
-                        _resamplePhase = 0f;
-                    }
-                    else
-                    {
-                        FillDecaySilence(data, frames, channels);
-                        return;
-                    }
-                }
-
-                for (int f = 0; f < frames; f++)
-                {
-                    if (!_isPlayingBuffer)
-                    {
-                        _currPlaySample *= 0.92f;
-                        WriteFrame(data, f, channels, Mathf.Clamp(_currPlaySample * _playbackGain, -0.98f, 0.98f));
                         continue;
                     }
 
-                    _resamplePhase += step;
-                    while (_resamplePhase >= 1f)
-                    {
-                        if (_ringCount == 0)
-                        {
-                            _isPlayingBuffer = false;
-                            _resamplePhase = 0f;
-                            break;
-                        }
+                    MixSenderStream(stream, data, frames, channels, step);
+                    mixedAny = true;
+                }
+            }
 
-                        _prevPlaySample = _currPlaySample;
-                        _currPlaySample = _ringBuffer[_ringRead];
-                        _ringRead = (_ringRead + 1) % RingCapacity;
-                        _ringCount--;
-                        _resamplePhase -= 1f;
-                    }
-
-                    float sample = _isPlayingBuffer
-                        ? _prevPlaySample + (_currPlaySample - _prevPlaySample) * Mathf.Clamp01(_resamplePhase)
-                        : _currPlaySample;
-                    if (!_isPlayingBuffer) _currPlaySample *= 0.92f;
-
-                    float outVal = Mathf.Clamp(sample * _playbackGain, -0.98f, 0.98f);
-                    WriteFrame(data, f, channels, outVal);
+            if (mixedAny)
+            {
+                for (int i = 0; i < data.Length; i++)
+                {
+                    data[i] = Mathf.Clamp(data[i], -0.98f, 0.98f);
                 }
             }
         }
 
-        private void FillDecaySilence(float[] data, int frames, int channels)
+        private void MixSenderStream(SenderStream stream, float[] data, int frames, int channels, float step)
         {
-            if (Mathf.Abs(_currPlaySample) < 0.0001f)
+            if (!stream.IsPlayingBuffer)
             {
-                _currPlaySample = 0f;
-                _prevPlaySample = 0f;
-                Array.Clear(data, 0, data.Length);
-                return;
+                if (stream.RingCount >= PreBufferSamples)
+                {
+                    stream.IsPlayingBuffer = true;
+                    stream.PrevSample = stream.CurrSample;
+                    if (stream.RingCount > 0)
+                    {
+                        stream.CurrSample = stream.RingBuffer[stream.RingRead];
+                        stream.RingRead = (stream.RingRead + 1) % RingCapacity;
+                        stream.RingCount--;
+                    }
+                    stream.ResamplePhase = 0f;
+                }
+                else
+                {
+                    if (Mathf.Abs(stream.CurrSample) < 0.0001f)
+                    {
+                        stream.CurrSample = 0f;
+                        stream.PrevSample = 0f;
+                        return;
+                    }
+                    for (int f = 0; f < frames; f++)
+                    {
+                        stream.CurrSample *= 0.92f;
+                        AddFrame(data, f, channels, stream.CurrSample * _playbackGain);
+                    }
+                    stream.PrevSample = stream.CurrSample;
+                    return;
+                }
             }
 
             for (int f = 0; f < frames; f++)
             {
-                _currPlaySample *= 0.92f;
-                WriteFrame(data, f, channels, Mathf.Clamp(_currPlaySample * _playbackGain, -0.98f, 0.98f));
+                if (!stream.IsPlayingBuffer)
+                {
+                    stream.CurrSample *= 0.92f;
+                    AddFrame(data, f, channels, stream.CurrSample * _playbackGain);
+                    continue;
+                }
+
+                stream.ResamplePhase += step;
+                while (stream.ResamplePhase >= 1f)
+                {
+                    if (stream.RingCount == 0)
+                    {
+                        stream.IsPlayingBuffer = false;
+                        stream.ResamplePhase = 0f;
+                        break;
+                    }
+
+                    stream.PrevSample = stream.CurrSample;
+                    stream.CurrSample = stream.RingBuffer[stream.RingRead];
+                    stream.RingRead = (stream.RingRead + 1) % RingCapacity;
+                    stream.RingCount--;
+                    stream.ResamplePhase -= 1f;
+                }
+
+                float sample = stream.IsPlayingBuffer
+                    ? stream.PrevSample + (stream.CurrSample - stream.PrevSample) * Mathf.Clamp01(stream.ResamplePhase)
+                    : stream.CurrSample;
+                if (!stream.IsPlayingBuffer) stream.CurrSample *= 0.92f;
+
+                AddFrame(data, f, channels, sample * _playbackGain);
             }
-            _prevPlaySample = _currPlaySample;
         }
 
-        private static void WriteFrame(float[] data, int frameIndex, int channels, float value)
+        private static void AddFrame(float[] data, int frameIndex, int channels, float value)
         {
             int baseIdx = frameIndex * channels;
             for (int c = 0; c < channels; c++)
             {
-                data[baseIdx + c] = value;
+                data[baseIdx + c] += value;
             }
         }
 

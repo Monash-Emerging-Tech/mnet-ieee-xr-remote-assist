@@ -3,6 +3,7 @@ using System.IO;
 using Meta.XR.MRUtilityKit;
 using MRUKSpectator.CameraController;
 using MRUKSpectator.Markers;
+using MRUKSpectator.Models;
 using MRUKSpectator.Network;
 using MRUKSpectator.RealityCapture;
 using MRUKSpectator.Simulation;
@@ -88,6 +89,7 @@ namespace MRUKSpectator.Editor
             mgrGo.AddComponent<SpectatorMarkerManager>();
             mgrGo.AddComponent<SpectatorAnnotationManager>();
             mgrGo.AddComponent<SpectatorVoiceChat>();
+            mgrGo.AddComponent<SpectatorModelManager>();
             mgrGo.AddComponent<SupervisorController>();
             mgrGo.AddComponent<SpectatorCameraStreamManager>();
             mgrGo.AddComponent<SpectatorMockQuestSimulator>();
@@ -132,7 +134,9 @@ namespace MRUKSpectator.Editor
                 senderGo.AddComponent<SpectatorMarkerManager>();
                 senderGo.AddComponent<SpectatorAnnotationManager>();
                 senderGo.AddComponent<SpectatorVoiceChat>();
+                senderGo.AddComponent<SpectatorModelManager>();
                 senderGo.AddComponent<QuestSettingsMenu>();
+                senderGo.AddComponent<QuestFarRayVisualizer>();
                 senderGo.AddComponent<SupervisorPresenceView>();
                 senderGo.AddComponent<QuestRealityCapture>();
             }
@@ -150,9 +154,17 @@ namespace MRUKSpectator.Editor
                 {
                     sender.gameObject.AddComponent<SpectatorVoiceChat>();
                 }
+                if (sender.GetComponent<SpectatorModelManager>() == null)
+                {
+                    sender.gameObject.AddComponent<SpectatorModelManager>();
+                }
                 if (sender.GetComponent<QuestSettingsMenu>() == null)
                 {
                     sender.gameObject.AddComponent<QuestSettingsMenu>();
+                }
+                if (sender.GetComponent<QuestFarRayVisualizer>() == null)
+                {
+                    sender.gameObject.AddComponent<QuestFarRayVisualizer>();
                 }
                 if (sender.GetComponent<SupervisorPresenceView>() == null)
                 {

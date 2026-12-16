@@ -37,6 +37,10 @@ namespace MRUKSpectator.Network
         public event Action<StrokeAnnotationPacket> OnStrokeSpawnReceived;
         public event Action OnAnnotationsClearReceived;
         public event Action OnAnnotationUndoReceived;
+        public event Action<ModelSpawnPacket> OnModelSpawnReceived;
+        public event Action<ModelPosePacket> OnModelPoseReceived;
+        public event Action<string> OnModelDeleteReceived;
+        public event Action OnModelsClearReceived;
 
         public bool IsRunning { get; private set; }
         public int ConnectedClientCount => _clientThreads.Count;
@@ -76,6 +80,13 @@ namespace MRUKSpectator.Network
         private readonly ConcurrentQueue<StrokeAnnotationPacket> _spawnStrokeQueue = new();
         private readonly ConcurrentQueue<bool> _clearAnnotationsQueue = new();
         private readonly ConcurrentQueue<bool> _undoAnnotationQueue = new();
+        private readonly ConcurrentQueue<ModelSpawnPacket> _spawnModelQueue = new();
+        private readonly ConcurrentQueue<ModelPosePacket> _moveModelQueue = new();
+        private readonly ConcurrentQueue<string> _deleteModelQueue = new();
+        private readonly ConcurrentQueue<bool> _clearModelsQueue = new();
+        private readonly ConcurrentDictionary<string, byte[]> _cachedModels = new();
+        private readonly List<(PacketType Type, byte[] Payload)> _cachedAnnotations = new();
+        private readonly object _annotationCacheLock = new();
         private readonly Dictionary<string, CameraFramePacket> _latestCameraFrames = new();
 
         private static readonly Color32[] PlayerColorPalette = new Color32[]
@@ -244,6 +255,26 @@ namespace MRUKSpectator.Network
                 OnAnnotationUndoReceived?.Invoke();
             }
 
+            while (_spawnModelQueue.TryDequeue(out var modelSpawn))
+            {
+                OnModelSpawnReceived?.Invoke(modelSpawn);
+            }
+
+            while (_moveModelQueue.TryDequeue(out var modelPose))
+            {
+                OnModelPoseReceived?.Invoke(modelPose);
+            }
+
+            while (_deleteModelQueue.TryDequeue(out var delModelId))
+            {
+                OnModelDeleteReceived?.Invoke(delModelId);
+            }
+
+            while (_clearModelsQueue.TryDequeue(out _))
+            {
+                OnModelsClearReceived?.Invoke();
+            }
+
             bool hasRigPose = false;
             CameraRigPosePacket latestRigPose = default;
             while (_cameraRigPoseQueue.TryDequeue(out var rigPose))
@@ -367,6 +398,25 @@ namespace MRUKSpectator.Network
                         byte[] wbVisFramed = PacketFramer.WrapPacket(PacketType.WhiteboardVisibility, new byte[] { 0 });
                         stream.Write(wbVisFramed, 0, wbVisFramed.Length);
                     }
+
+                    // Send any uploaded 3D models to newly connected headset
+                    foreach (var kv in _cachedModels)
+                    {
+                        byte[] modelFramed = PacketFramer.WrapPacket(PacketType.SpawnModel, kv.Value);
+                        stream.Write(modelFramed, 0, modelFramed.Length);
+                    }
+
+                    // Send any existing 3D arrows and strokes to newly connected headset
+                    List<(PacketType Type, byte[] Payload)> annotSnapshot;
+                    lock (_annotationCacheLock)
+                    {
+                        annotSnapshot = new List<(PacketType, byte[])>(_cachedAnnotations);
+                    }
+                    for (int i = 0; i < annotSnapshot.Count; i++)
+                    {
+                        byte[] annotFramed = PacketFramer.WrapPacket(annotSnapshot[i].Type, annotSnapshot[i].Payload);
+                        stream.Write(annotFramed, 0, annotFramed.Length);
+                    }
                 }
 
                 while (!_shouldStop && client.Connected)
@@ -456,24 +506,55 @@ namespace MRUKSpectator.Network
 
                                 case PacketType.SpawnArrow:
                                     ArrowAnnotationPacket arrow = ArrowAnnotationPacket.Deserialize(payload);
+                                    CacheAnnotation(PacketType.SpawnArrow, payload);
                                     _spawnArrowQueue.Enqueue(arrow);
                                     BroadcastPacketExcept(endpoint, PacketType.SpawnArrow, payload);
                                     break;
 
                                 case PacketType.SpawnStroke:
                                     StrokeAnnotationPacket stroke = StrokeAnnotationPacket.Deserialize(payload);
+                                    CacheAnnotation(PacketType.SpawnStroke, payload);
                                     _spawnStrokeQueue.Enqueue(stroke);
                                     BroadcastPacketExcept(endpoint, PacketType.SpawnStroke, payload);
                                     break;
 
                                 case PacketType.ClearAnnotations:
+                                    ClearAnnotationCache();
                                     _clearAnnotationsQueue.Enqueue(true);
                                     BroadcastPacketExcept(endpoint, PacketType.ClearAnnotations, payload);
                                     break;
 
                                 case PacketType.UndoAnnotation:
+                                    UndoAnnotationCache();
                                     _undoAnnotationQueue.Enqueue(true);
                                     BroadcastPacketExcept(endpoint, PacketType.UndoAnnotation, payload);
+                                    break;
+
+                                case PacketType.SpawnModel:
+                                    ModelSpawnPacket spawnModel = ModelSpawnPacket.Deserialize(payload);
+                                    _cachedModels[spawnModel.modelId] = payload;
+                                    _spawnModelQueue.Enqueue(spawnModel);
+                                    BroadcastPacketExcept(endpoint, PacketType.SpawnModel, payload);
+                                    break;
+
+                                case PacketType.MoveModel:
+                                    ModelPosePacket moveModel = ModelPosePacket.Deserialize(payload);
+                                    UpdateCachedModelPose(moveModel);
+                                    _moveModelQueue.Enqueue(moveModel);
+                                    BroadcastPacketExcept(endpoint, PacketType.MoveModel, payload);
+                                    break;
+
+                                case PacketType.DeleteModel:
+                                    string delModelId = Encoding.UTF8.GetString(payload ?? Array.Empty<byte>());
+                                    _cachedModels.TryRemove(delModelId, out _);
+                                    _deleteModelQueue.Enqueue(delModelId);
+                                    BroadcastPacketExcept(endpoint, PacketType.DeleteModel, payload);
+                                    break;
+
+                                case PacketType.ClearModels:
+                                    _cachedModels.Clear();
+                                    _clearModelsQueue.Enqueue(true);
+                                    BroadcastPacketExcept(endpoint, PacketType.ClearModels, payload);
                                     break;
 
                                 case PacketType.WhiteboardDrawLine:
@@ -612,22 +693,104 @@ namespace MRUKSpectator.Network
 
         public void SendArrowSpawn(ArrowAnnotationPacket packet)
         {
-            BroadcastPacket(PacketType.SpawnArrow, ArrowAnnotationPacket.Serialize(packet));
+            byte[] payload = ArrowAnnotationPacket.Serialize(packet);
+            CacheAnnotation(PacketType.SpawnArrow, payload);
+            BroadcastPacket(PacketType.SpawnArrow, payload);
         }
 
         public void SendStrokeSpawn(StrokeAnnotationPacket packet)
         {
-            BroadcastPacket(PacketType.SpawnStroke, StrokeAnnotationPacket.Serialize(packet));
+            byte[] payload = StrokeAnnotationPacket.Serialize(packet);
+            CacheAnnotation(PacketType.SpawnStroke, payload);
+            BroadcastPacket(PacketType.SpawnStroke, payload);
         }
 
         public void SendAnnotationsClear()
         {
+            ClearAnnotationCache();
             BroadcastPacket(PacketType.ClearAnnotations, Array.Empty<byte>());
         }
 
         public void SendAnnotationUndo()
         {
+            UndoAnnotationCache();
             BroadcastPacket(PacketType.UndoAnnotation, Array.Empty<byte>());
+        }
+
+        private void CacheAnnotation(PacketType type, byte[] payload)
+        {
+            if (payload == null) return;
+            lock (_annotationCacheLock)
+            {
+                _cachedAnnotations.Add((type, payload));
+            }
+        }
+
+        private void ClearAnnotationCache()
+        {
+            lock (_annotationCacheLock)
+            {
+                _cachedAnnotations.Clear();
+            }
+        }
+
+        private void UndoAnnotationCache()
+        {
+            lock (_annotationCacheLock)
+            {
+                if (_cachedAnnotations.Count > 0)
+                {
+                    _cachedAnnotations.RemoveAt(_cachedAnnotations.Count - 1);
+                }
+            }
+        }
+
+        public void SendModelSpawn(ModelSpawnPacket packet)
+        {
+            byte[] payload = ModelSpawnPacket.Serialize(packet);
+            if (!string.IsNullOrEmpty(packet.modelId))
+            {
+                _cachedModels[packet.modelId] = payload;
+            }
+            BroadcastPacket(PacketType.SpawnModel, payload);
+        }
+
+        public void SendModelPose(ModelPosePacket packet)
+        {
+            UpdateCachedModelPose(packet);
+            BroadcastPacket(PacketType.MoveModel, ModelPosePacket.Serialize(packet));
+        }
+
+        public void SendModelDelete(string modelId)
+        {
+            if (!string.IsNullOrEmpty(modelId))
+            {
+                _cachedModels.TryRemove(modelId, out _);
+            }
+            BroadcastPacket(PacketType.DeleteModel, Encoding.UTF8.GetBytes(modelId ?? string.Empty));
+        }
+
+        public void SendModelsClear()
+        {
+            _cachedModels.Clear();
+            BroadcastPacket(PacketType.ClearModels, Array.Empty<byte>());
+        }
+
+        private void UpdateCachedModelPose(ModelPosePacket pose)
+        {
+            if (string.IsNullOrEmpty(pose.modelId)) return;
+            if (_cachedModels.TryGetValue(pose.modelId, out byte[] existing))
+            {
+                try
+                {
+                    ModelSpawnPacket pkt = ModelSpawnPacket.Deserialize(existing);
+                    pkt.localPosition = pose.localPosition;
+                    pkt.localRotation = pose.localRotation;
+                    pkt.scale = pose.scale;
+                    _cachedModels[pose.modelId] = ModelSpawnPacket.Serialize(pkt);
+                }
+                catch { }
+            }
         }
 
         public List<string> GetConnectedClientIps()

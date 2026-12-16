@@ -2,10 +2,12 @@ using System;
 using System.Collections.Generic;
 using MRUKSpectator.CameraController;
 using MRUKSpectator.Markers;
+using MRUKSpectator.Models;
 using MRUKSpectator.Network;
 using MRUKSpectator.RealityCapture;
 using MRUKSpectator.Simulation;
 using MRUKSpectator.Supervisor;
+using MRUKSpectator.Visualization;
 using MRUKSpectator.Whiteboard;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -46,12 +48,15 @@ namespace MRUKSpectator.UI
         private GameObject _fpvSourceRow;
         private Image _fpvFeedBtnImage;
         private Image _fpv3DBtnImage;
+        private GameObject _playerSelectRow;
+        private Text _playerSelectBtnText;
         private Text _arrowBtnText;
         private Image _arrowBtnImage;
         private Text _lineBtnText;
         private Image _lineBtnImage;
         private Text _micBtnText;
         private Image _micBtnImage;
+        private Text _modelScaleBtnText;
         private GameObject _fpvArQuad;
         private MeshRenderer _fpvArQuadRenderer;
         private Material _fpvArQuadMat;
@@ -277,6 +282,11 @@ namespace MRUKSpectator.UI
             fpv3DBtn.onClick.AddListener(() => OrbitCameraController.Instance?.SetViewMode(PcViewMode.FirstPerson3D));
             _fpvSourceRow.SetActive(false);
 
+            _playerSelectRow = CreateRow(_dockPanel.transform, "PlayerSelectRow", 6, 26);
+            Button playerBtn = CreateButton(_playerSelectRow.transform, "BtnSwitchPlayer", "Headset: Player 1 — Switch", out _playerSelectBtnText, out _);
+            playerBtn.onClick.AddListener(() => SpectatorCameraStreamManager.Instance?.SelectNextPlayer());
+            _playerSelectRow.SetActive(false);
+
             // Live Quest RGB PIP container
             GameObject pipFrame = new GameObject("PipFrame");
             pipFrame.transform.SetParent(_dockPanel.transform, false);
@@ -384,7 +394,21 @@ namespace MRUKSpectator.UI
             Button micBtn = CreateButton(row6.transform, "BtnVoiceMic", "Mic: MUTED (Hold [T] PTT)", out _micBtnText, out _micBtnImage);
             micBtn.onClick.AddListener(() => SpectatorVoiceChat.Instance?.ToggleMute());
 
-            CreateText(_dockPanel.transform, "NavHint", "Drag: Orbit | WASD/QE: Move | R/L: Draw | Hold T: PTT", 10, FontStyle.Normal, textSecondary, 16);
+            // Row 7: 3D Model Upload
+            GameObject row7 = CreateRow(_dockPanel.transform, "DockRow7", 6, 30);
+            Button uploadModelBtn = CreateButton(row7.transform, "BtnUploadModel", "Upload .GLB/.OBJ", out _, out _);
+            uploadModelBtn.onClick.AddListener(() => SpectatorModelManager.Instance?.UploadModelFromDisk());
+
+            // Row 8: Selected Model Controls (Rotate, 1m/1cm Scale, Clear)
+            GameObject row8 = CreateRow(_dockPanel.transform, "DockRow8", 6, 30);
+            Button rotModelBtn = CreateButton(row8.transform, "BtnRotateModel", "Rotate 45°", out _, out _);
+            rotModelBtn.onClick.AddListener(() => SpectatorModelManager.Instance?.RotateSelected(45f));
+            Button scaleModelBtn = CreateButton(row8.transform, "BtnScaleModel", "Scale: 1m", out _modelScaleBtnText, out _);
+            scaleModelBtn.onClick.AddListener(() => SpectatorModelManager.Instance?.ToggleSelectedCmScale());
+            Button clearModelsBtn = CreateButton(row8.transform, "BtnClearModels", "Clear Models", out _, out _);
+            clearModelsBtn.onClick.AddListener(() => SpectatorModelManager.Instance?.ClearAllModels(true));
+
+            CreateText(_dockPanel.transform, "NavHint", "Drag Model: Move | Alt+Scroll: Rotate | R/L: Draw | T: PTT", 10, FontStyle.Normal, textSecondary, 16);
         }
 
         private void RefreshUI()
@@ -393,6 +417,7 @@ namespace MRUKSpectator.UI
             var sim = SpectatorMockQuestSimulator.Instance;
             var markerMgr = SpectatorMarkerManager.Instance;
             var annotMgr = SpectatorAnnotationManager.Instance;
+            var modelMgr = SpectatorModelManager.Instance;
             var voice = SpectatorVoiceChat.Instance;
             var sup = SupervisorController.Instance;
 
@@ -473,10 +498,25 @@ namespace MRUKSpectator.UI
                 }
             }
 
+            if (_modelScaleBtnText != null)
+            {
+                bool cmScale = modelMgr != null && modelMgr.SelectedModel != null && modelMgr.SelectedModel.ModelScale < 0.1f;
+                _modelScaleBtnText.text = cmScale ? "Scale: 1cm" : "Scale: 1m";
+            }
+
             if (_realityStatusText != null)
             {
                 int annotCount = annotMgr != null ? annotMgr.AnnotationCount : 0;
-                _realityStatusText.text = $"Camera: {(hasLivePip ? "LIVE" : "Offline")} | Tape: {(measureOn ? "ON" : "OFF")} | Draw: {annotCount}";
+                int modelCount = modelMgr != null ? modelMgr.ModelCount : 0;
+                if (modelMgr != null && modelMgr.SelectedModel != null)
+                {
+                    Vector3 d = modelMgr.SelectedModel.CurrentDimensions;
+                    _realityStatusText.text = $"Model ({modelCount}): {d.x:F2}x{d.z:F2}x{d.y:F2}m | Draw: {annotCount}";
+                }
+                else
+                {
+                    _realityStatusText.text = $"Camera: {(hasLivePip ? "LIVE" : "Offline")} | Models: {modelCount} | Draw: {annotCount}";
+                }
             }
 
             if (_supervisorStatusText != null && sup != null)
@@ -503,6 +543,19 @@ namespace MRUKSpectator.UI
             if (_fpvSourceRow != null && _fpvSourceRow.activeSelf != isFpv) _fpvSourceRow.SetActive(isFpv);
             if (_fpvFeedBtnImage != null) _fpvFeedBtnImage.color = mode == PcViewMode.FirstPersonCameraFeed ? _btnActive : _btnNormal;
             if (_fpv3DBtnImage != null) _fpv3DBtnImage.color = mode == PcViewMode.FirstPerson3D ? _btnActive : _btnNormal;
+
+            var roomMgr = SpectatorRoomManager.Instance;
+            int totalPlayers = Mathf.Max(camMgr != null ? camMgr.ActiveCameraPlayerCount : 0, roomMgr != null ? roomMgr.GetPlayerIds().Count : 0);
+            bool showPlayerRow = totalPlayers > 1;
+            if (_playerSelectRow != null && _playerSelectRow.activeSelf != showPlayerRow)
+            {
+                _playerSelectRow.SetActive(showPlayerRow);
+            }
+            if (showPlayerRow && _playerSelectBtnText != null)
+            {
+                string activeId = camMgr != null && !string.IsNullOrEmpty(camMgr.SelectedPlayerId) ? camMgr.SelectedPlayerId : "Player_1";
+                _playerSelectBtnText.text = $"Headset: {activeId.Replace("_", " ")} ({totalPlayers}) — Switch";
+            }
 
             bool isFeedMode = mode == PcViewMode.FirstPersonCameraFeed;
             bool showWaitingOverlay = isFeedMode && !hasLivePip;

@@ -1,5 +1,6 @@
 using Meta.XR.MRUtilityKit;
 using MRUKSpectator.Markers;
+using MRUKSpectator.Models;
 using MRUKSpectator.Network;
 using MRUKSpectator.RealityCapture;
 using MRUKSpectator.Supervisor;
@@ -202,7 +203,10 @@ namespace MRUKSpectator.CameraController
         {
             var camMgr = SpectatorCameraStreamManager.Instance;
             MRUKRoom room = SupervisorRoomSpace.GetActiveRoom();
-            PlayerAvatarMarker primary = SpectatorRoomManager.Instance != null ? SpectatorRoomManager.Instance.GetPrimaryPlayer() : null;
+            string selId = camMgr != null ? camMgr.SelectedPlayerId : null;
+            PlayerAvatarMarker primary = (SpectatorRoomManager.Instance != null && !string.IsNullOrEmpty(selId)
+                ? SpectatorRoomManager.Instance.GetPlayer(selId)
+                : null) ?? SpectatorRoomManager.Instance?.GetPrimaryPlayer();
 
             bool shouldHideAvatar = _viewMode != PcViewMode.FreeRig;
             SpectatorRoomManager.Instance?.SetRoomVisualsHiddenForAr(_viewMode == PcViewMode.FirstPersonCameraFeed);
@@ -334,6 +338,8 @@ namespace MRUKSpectator.CameraController
             bool whiteboardGrabbed = WhiteboardDraggable.AnyWhiteboardGrabbed;
             bool markerPlacementMode = SpectatorMarkerManager.Instance != null && SpectatorMarkerManager.Instance.IsPlacementModeActive;
             bool annotationToolActive = SpectatorAnnotationManager.Instance != null && SpectatorAnnotationManager.Instance.IsToolActive;
+            bool modelInteracting = UploadedModelObject.AnyModelGrabbed ||
+                                    (SpectatorModelManager.Instance != null && SpectatorModelManager.Instance.IsDraggingModel);
 
             if (isFocusPressed && !whiteboardGrabbed && SpectatorRoomManager.Instance != null && SpectatorRoomManager.Instance.HasRoomLoaded)
             {
@@ -342,7 +348,7 @@ namespace MRUKSpectator.CameraController
 
             if (isLeftPressed)
             {
-                if (!_isOrbitingWithLeftClick && !isOverUI && !whiteboardGrabbed && !isShiftPressed && !isAltPressed && !markerPlacementMode && !annotationToolActive && !IsPointerOverWhiteboard(mouseScreenPos))
+                if (!_isOrbitingWithLeftClick && !isOverUI && !whiteboardGrabbed && !isShiftPressed && !isAltPressed && !markerPlacementMode && !annotationToolActive && !modelInteracting && !IsPointerOverWhiteboard(mouseScreenPos))
                 {
                     _isOrbitingWithLeftClick = true;
                 }
@@ -425,7 +431,8 @@ namespace MRUKSpectator.CameraController
                                         (SpectatorMarkerManager.Instance.IsPlacementModeActive ||
                                          isShiftPressed ||
                                          SpectatorMarkerManager.Instance.IsHoveringMarker);
-            if (!isOverUI && !whiteboardGrabbed && !markerScrollCaptured && Mathf.Abs(scroll) > 0.0001f)
+            bool modelRotateCaptured = isAltPressed && SpectatorModelManager.Instance != null && SpectatorModelManager.Instance.SelectedModel != null;
+            if (!isOverUI && !whiteboardGrabbed && !markerScrollCaptured && !modelRotateCaptured && Mathf.Abs(scroll) > 0.0001f)
             {
                 float zoomStep = scroll * _zoomSensitivity * Mathf.Clamp(_distance * 0.35f, 0.4f, 2.5f);
                 _distance = Mathf.Clamp(_distance - zoomStep, _minDistance, _maxDistance);

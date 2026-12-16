@@ -127,6 +127,10 @@ namespace MRUKSpectator.Visualization
             {
                 gameObject.AddComponent<SpectatorVoiceChat>();
             }
+            if (!TryGetComponent<MRUKSpectator.Models.SpectatorModelManager>(out _))
+            {
+                gameObject.AddComponent<MRUKSpectator.Models.SpectatorModelManager>();
+            }
         }
 
         private void Start()
@@ -773,6 +777,19 @@ namespace MRUKSpectator.Visualization
         {
             foreach (var p in _players.Values) return p;
             return null;
+        }
+
+        public PlayerAvatarMarker GetPlayer(string playerId)
+        {
+            if (string.IsNullOrEmpty(playerId)) return null;
+            return _players.TryGetValue(playerId, out var p) ? p : null;
+        }
+
+        public List<string> GetPlayerIds()
+        {
+            var ids = new List<string>(_players.Keys);
+            ids.Sort(StringComparer.Ordinal);
+            return ids;
         }
 
         public IReadOnlyCollection<PlayerAvatarMarker> GetAllPlayers() => _players.Values;

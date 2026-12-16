@@ -28,7 +28,11 @@ namespace MRUKSpectator.Network
         SpawnArrow = 50,
         SpawnStroke = 51,
         ClearAnnotations = 52,
-        UndoAnnotation = 53
+        UndoAnnotation = 53,
+        SpawnModel = 60,
+        MoveModel = 61,
+        DeleteModel = 62,
+        ClearModels = 63
     }
 
     [Serializable]
@@ -650,6 +654,120 @@ namespace MRUKSpectator.Network
         }
     }
 
+    [Serializable]
+    public struct ModelSpawnPacket
+    {
+        public string modelId;
+        public string modelName;
+        public byte format; // 0 = GLB, 1 = OBJ, 2 = SampleChair
+        public Vector3 localPosition;
+        public Quaternion localRotation;
+        public float scale;
+        public byte[] fileBytes;
+
+        public static byte[] Serialize(ModelSpawnPacket packet)
+        {
+            int len = packet.fileBytes != null ? packet.fileBytes.Length : 0;
+            using (var ms = new MemoryStream(96 + len))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.modelId ?? Guid.NewGuid().ToString("N").Substring(0, 8));
+                writer.Write(packet.modelName ?? "Model");
+                writer.Write(packet.format);
+                writer.Write(packet.localPosition.x);
+                writer.Write(packet.localPosition.y);
+                writer.Write(packet.localPosition.z);
+                writer.Write(packet.localRotation.x);
+                writer.Write(packet.localRotation.y);
+                writer.Write(packet.localRotation.z);
+                writer.Write(packet.localRotation.w);
+                writer.Write(packet.scale > 0.0001f ? packet.scale : 1.0f);
+                writer.Write(len);
+                if (len > 0)
+                {
+                    writer.Write(packet.fileBytes, 0, len);
+                }
+                return ms.ToArray();
+            }
+        }
+
+        public static ModelSpawnPacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                string id = reader.ReadString();
+                string name = reader.ReadString();
+                byte fmt = reader.ReadByte();
+                Vector3 pos = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle());
+                Quaternion rot = PosePacket.ReadSafeQuaternion(reader);
+                float scale = reader.ReadSingle();
+                int len = reader.ReadInt32();
+                if (len < 0 || len > 31 * 1024 * 1024)
+                {
+                    throw new InvalidDataException($"Invalid ModelSpawn payload size: {len}");
+                }
+                byte[] bytes = len > 0 ? reader.ReadBytes(len) : Array.Empty<byte>();
+                if (bytes.Length != len)
+                {
+                    throw new EndOfStreamException("Truncated ModelSpawn payload");
+                }
+                return new ModelSpawnPacket
+                {
+                    modelId = id,
+                    modelName = name,
+                    format = fmt,
+                    localPosition = pos,
+                    localRotation = rot,
+                    scale = scale > 0.0001f ? scale : 1.0f,
+                    fileBytes = bytes
+                };
+            }
+        }
+    }
+
+    [Serializable]
+    public struct ModelPosePacket
+    {
+        public string modelId;
+        public Vector3 localPosition;
+        public Quaternion localRotation;
+        public float scale;
+
+        public static byte[] Serialize(ModelPosePacket packet)
+        {
+            using (var ms = new MemoryStream(64))
+            using (var writer = new BinaryWriter(ms))
+            {
+                writer.Write(packet.modelId ?? string.Empty);
+                writer.Write(packet.localPosition.x);
+                writer.Write(packet.localPosition.y);
+                writer.Write(packet.localPosition.z);
+                writer.Write(packet.localRotation.x);
+                writer.Write(packet.localRotation.y);
+                writer.Write(packet.localRotation.z);
+                writer.Write(packet.localRotation.w);
+                writer.Write(packet.scale > 0.0001f ? packet.scale : 1.0f);
+                return ms.ToArray();
+            }
+        }
+
+        public static ModelPosePacket Deserialize(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var reader = new BinaryReader(ms))
+            {
+                return new ModelPosePacket
+                {
+                    modelId = reader.ReadString(),
+                    localPosition = new Vector3(reader.ReadSingle(), reader.ReadSingle(), reader.ReadSingle()),
+                    localRotation = PosePacket.ReadSafeQuaternion(reader),
+                    scale = reader.ReadSingle()
+                };
+            }
+        }
+    }
+
     public static class PacketFramer
     {
         public const int DefaultTcpPort = 9050;
@@ -696,7 +814,7 @@ namespace MRUKSpectator.Network
             int payloadLength = (header[0] << 24) | (header[1] << 16) | (header[2] << 8) | header[3];
             type = (PacketType)header[4];
 
-            if (payloadLength < 0 || payloadLength > 10 * 1024 * 1024) // 10MB sanity cap
+            if (payloadLength < 0 || payloadLength > 32 * 1024 * 1024) // 32MB sanity cap
             {
                 throw new InvalidDataException($"Invalid packet size: {payloadLength}");
             }
